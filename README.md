@@ -2,7 +2,7 @@
 
 > *Named after the hundred-eyed giant Argus Panoptes — the all-seeing watchman.*
 
-Self-hosted **advisory** AI code review for [Mercury](https://github.com/392fyc/Mercury) and other repositories, powered by [PR-Agent](https://github.com/qodo-ai/pr-agent) 0.38.0 and two models that review each PR side by side: `gpt-6.2-sol` called directly through OpenAI's Responses API, and `claude-opus-5-5` through the Anthropic Messages API (see [Dual review](#dual-review)).
+Self-hosted **advisory** AI code review for [Mercury](https://github.com/392fyc/Mercury) and other repositories, powered by [PR-Agent](https://github.com/qodo-ai/pr-agent) 0.38.0 and `gpt-6.2-sol` called directly through OpenAI's Responses API. A second review line on `claude-opus-5-5` (the Anthropic Messages API) is available but off (see [Dual review](#dual-review)).
 
 Argus gives advice. It never blocks a merge and never approves one: every review it submits is a GitHub `COMMENT`.
 
@@ -17,7 +17,7 @@ Argus gives advice. It never blocks a merge and never approves one: every review
 | **No repeats** | A finding that matches an existing Argus thread on the same file is not posted again when a person resolved that thread, a person replied in it, Argus judged a reply in it (accepted, "Follow-up" or escalated), or it is still open. A thread that Argus itself closed (its fix-detection and outdated rules do that whenever lines change) does not count: that only says the lines were edited, so a problem that is still there can be reported again. A finding is a repeat only when it says the same thing (same file and shared distinctive words); a different problem next to an old thread is posted. A review a person asks for on an unchanged head still reports what it found; only an automatic run on an unchanged head is cut short (Argus #58). |
 | **Threshold** | Only findings of medium severity or higher are posted (`[argus_review] min_severity`, default `Medium`). Style, naming, typos and wording are dropped. A finding whose severity cannot be recognised counts as Medium and is kept, never silently dropped. |
 | **Spend cap** | A monthly budget the owner sets on the deployment host (not in this public repository), resetting on the 15th (Asia/Tokyo). When it is used up Argus stops, says so once, and resumes at the next reset. See [Budget](#budget). |
-| **Dual review** | GPT and Claude draft independently, then both cross-check the same anonymous candidates. Argus publishes one report and marks incomplete checks. See [Dual review](#dual-review). |
+| **Dual review** | Off (Argus #75). When turned on, GPT and Claude draft independently, then both cross-check the same anonymous candidates; Argus publishes one report and marks incomplete checks. See [Dual review](#dual-review). |
 
 ## Quick Start
 
@@ -44,10 +44,8 @@ Argus: PR-Agent 0.38.0 + patches (Docker, QNAP NAS)
     |-- budget check (argus_budget.py): stop if this month's cap is used up
     |-- read .argus/review.toml + context files from the PR's target branch (argus_context.py)
     |-- fetch the whole PR diff (30 lines of context before each change, 10 after) — `.gitignore` included, which PR-Agent's default extension filter drops (Argus #58)
-    |-- at the same time (argus_dual.py):
-    |     |-- gpt-6.2-sol through OpenAI Responses, reasoning effort "high"
-    |     |-- claude-opus-5-5 through the Anthropic Messages API, adaptive thinking, effort "high"
-    |-- merge the two answers; mark findings both report as agreed
+    |-- gpt-6.2-sol through OpenAI Responses, reasoning effort "high"
+    |   (with the dual review on, argus_dual.py also runs claude-opus-5-5 and cross-checks the two)
     |-- drop findings: skip_paths, below the severity threshold, repeats of existing threads;
     |   keep at most num_max_findings (5) inline
     |-- submit one GitHub review (COMMENT) with inline suggestions
@@ -149,6 +147,8 @@ How it works:
 
 ## Dual review
 
+**The dual review is off** (`enabled = false`, Argus #75): in nine reviews of its first live use the Claude line found one issue, which the GPT line had also reported, at a higher cost per review. The rest of this section describes the line for a deployment that turns it back on.
+
 `argus_dual.py` (Mercury #821) starts each `review` on two lines at the same time and then verifies the draft findings before Argus's filters run. Other commands (`describe`, `improve`, `ask`, reply judging) stay on GPT alone.
 
 | Line | Model | Called through |
@@ -172,7 +172,7 @@ When a manual review loses its GitHub connection while opening the PR, Argus rec
 
 **The Claude budget.** The Claude line has its own ledger (`logs/budget-anthropic.json`, path from `ARGUS_BUDGET_ANTHROPIC_PATH`) and its own cap, with the same rules as [Budget](#budget): `[argus_budget_anthropic]` in `configuration.toml` holds the reset day (1st), timezone and prices; the cap is `ARGUS_BUDGET_ANTHROPIC__MONTHLY_USD` in the host's `.env`. Without a cap the Claude line makes no call. A 402, a spend-limit 400 or a "credit balance" error marks the Claude period used up; an ordinary 429 or 529 does not. A request the API refused with an error status costs nothing; a connection that could not be opened (DNS failure, refused connection, connect timeout) or arguments the SDK rejected before building the request cost nothing either; any other failure (a timeout, a stream that broke off or reported an error after it started, a dropped connection) is charged an estimate (the prompt, counted in tokens as the GPT line counts its own, plus the request's output limit `max_tokens`, the most it can have produced), since the provider may have billed it and no usage comes back. This can over-count, never under-count. Every charge is written before the connection is closed and cannot be interrupted by cancelling the review, so a cancellation never loses one. The amounts never appear on a PR.
 
-**Turning it on or off.** `[argus_dual_review] enabled = true` in `configuration.toml` (read from the global settings, so a reviewed repository cannot change it). With `enabled = false` the review path is PR-Agent's own, unchanged. The packaged configuration sets `cross_check = true`. With `cross_check = false` the original parallel review and comparison section are used.
+**Turning it on or off.** `[argus_dual_review] enabled` in `configuration.toml` (read from the global settings, so a reviewed repository cannot change it); the packaged configuration sets `false`. With `enabled = false` the review path is PR-Agent's own, unchanged, and the Anthropic key and the Claude cap are not needed. To turn it on, set `true` and add both to the host (see [First deployment](#first-deployment)). The packaged configuration sets `cross_check = true`. With `cross_check = false` the original parallel review and comparison section are used.
 
 ## Runtime settings
 
@@ -221,8 +221,8 @@ ARGUS_REVIEW__MAX_AI_TIMEOUT=1200   # raises the per-comment limit
 | File | Purpose |
 |------|---------|
 | `configuration.toml` | PR-Agent settings (model, auto-commands, review rules) plus `[argus_review]`, `[argus_budget]`, `[argus_dual_review]` and `[argus_budget_anthropic]` |
-| `.secrets.toml` | OpenAI key, Anthropic key (optional, for the Claude line) and GitHub App credentials (`.secrets.toml.template` lists the key names) |
-| `.env` | Port and tunnel token; the monthly spend cap `ARGUS_BUDGET__MONTHLY_USD`, required ([Budget](#budget)); the Claude line's cap `ARGUS_BUDGET_ANTHROPIC__MONTHLY_USD`, optional ([Dual review](#dual-review)); optional overrides of the model settings ([Runtime settings](#runtime-settings)) |
+| `.secrets.toml` | OpenAI key, Anthropic key (only when the dual review is on, for the Claude line) and GitHub App credentials (`.secrets.toml.template` lists the key names) |
+| `.env` | Port and tunnel token; the monthly spend cap `ARGUS_BUDGET__MONTHLY_USD`, required ([Budget](#budget)); the Claude line's cap `ARGUS_BUDGET_ANTHROPIC__MONTHLY_USD`, only when the dual review is on ([Dual review](#dual-review)); optional overrides of the model settings ([Runtime settings](#runtime-settings)) |
 | `.argus/review.toml` (in each reviewed repository, on its target branch) | Project focus, context files, skip paths |
 
 `[argus_review]`: `min_severity` (`Trivial`, `Minor`, `Medium`, `Major`, `Critical`; default `Medium`), `suppress_repeated_findings` (default `true`), `context_token_ratio` (default `0.25`), and the limits of the trigger-comment arguments, `max_ai_timeout` (default `900`) and `reasoning_efforts` (default `["low", "medium", "high"]`). Severity comes from the finding's `issue_header`; the review prompt asks the model to start headers with `Critical Bug`, `Security`, `Possible Bug`, `Performance` or `Possible Issue`, which all rank Medium or higher.
@@ -267,13 +267,13 @@ Things that cannot be checked from this repository and need a human on the NAS:
 4. Check `logs/budget.json` after the first review: `spent_usd` should be a plausible figure for the usage shown in the log.
 5. Review the token numbers of a large PR against `max_model_tokens = 80000`.
 6. **Before the pull request that moved the cap out of `configuration.toml` is merged** (Argus #65), set `ARGUS_BUDGET__MONTHLY_USD` in the NAS `.env`; without it the deployed Argus makes no model call. After the deploy, the start-up log shows `[Argus Budget] monthly cap: <value>`.
-7. **For the Claude line of the dual review**, add `[anthropic] key` to the NAS `.secrets.toml` and `ARGUS_BUDGET_ANTHROPIC__MONTHLY_USD` to the NAS `.env`, then recreate the container. The start-up log line `[Argus Dual] second line: on, claude-opus-5-5; API key set; monthly cap set` confirms both. After the first review, check the "双线对照" section on the PR and `logs/budget-anthropic.json`.
+7. **For the Claude line of the dual review** (only when `[argus_dual_review] enabled = true`), add `[anthropic] key` to the NAS `.secrets.toml` and `ARGUS_BUDGET_ANTHROPIC__MONTHLY_USD` to the NAS `.env`, then recreate the container. The start-up log line `[Argus Dual] second line: on, claude-opus-5-5; API key set; monthly cap set` confirms both. After the first review, check the "双线对照" section on the PR and `logs/budget-anthropic.json`.
 
 ## Cost
 
 Priced per the table in `[argus_budget]`: `gpt-6.2-sol` costs 2.00 USD per million input tokens, 0.10 per million cached input tokens and 10.00 per million output tokens (OpenAI's pricing page). The monthly cap above bounds the total; see its limit.
 
-The Claude line is priced per `[argus_budget_anthropic]`: `claude-opus-5-5` costs 4.00 USD per million input tokens, 0.20 per million cache-hit tokens (a cache write 1.25 x input) and 20.00 per million output tokens, thinking included (Anthropic's pricing page). Its tokenizer counts the same text as more tokens than GPT's, so a review on the Claude line costs roughly two to three times the GPT line's. Its own cap bounds it.
+When the dual review is on, the Claude line is priced per `[argus_budget_anthropic]`: `claude-opus-5-5` costs 4.00 USD per million input tokens, 0.20 per million cache-hit tokens (a cache write 1.25 x input) and 20.00 per million output tokens, thinking included (Anthropic's pricing page). Its tokenizer counts the same text as more tokens than GPT's, so a review on the Claude line costs roughly two to three times the GPT line's. Its own cap bounds it.
 
 ## Related
 
