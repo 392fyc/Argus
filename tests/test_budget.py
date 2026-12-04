@@ -110,6 +110,34 @@ def test_unknown_timezone_uses_utc_not_a_crash():
     assert start.utcoffset() == timedelta(0)
 
 
+def test_fixed_period_boundaries_follow_local_midnight_every_30_days():
+    cfg = ab.parse_config({"fixed_period_anchor": "2026-12-14", "reset_day": 1})
+    utc = timezone.utc
+    assert ab.period_bounds(at(2026, 12, 13, 14, 59, 59, utc), cfg) == (
+        at(2026, 11, 14), at(2026, 12, 14))
+    assert ab.period_bounds(at(2026, 12, 13, 15, 0, 0, utc), cfg) == (
+        at(2026, 12, 14), at(2027, 1, 13))
+    assert ab.period_bounds(at(2027, 1, 13), cfg) == (
+        at(2027, 1, 13), at(2027, 2, 12))
+
+
+def test_fixed_period_does_not_discard_spending_before_the_boundary(tmp_path):
+    path = str(tmp_path / "budget.json")
+    clock = Clock(at(2026, 12, 13, 23, 59, 59))
+    ab.BudgetLedger(path=path, config=CFG, clock=clock).record_cost(10)
+    cfg = ab.parse_config({"fixed_period_anchor": "2026-12-14", "monthly_usd": 10})
+    ledger = ab.BudgetLedger(path=path, config=cfg, clock=clock)
+    assert ledger.is_exhausted()
+    assert ledger.snapshot() == (10, at(2026, 11, 15))
+    clock.now = at(2026, 12, 14)
+    assert not ledger.is_exhausted()
+    assert ledger.snapshot() == (0, clock.now)
+    ledger.record_cost(10)
+    clock.now = at(2027, 1, 13)
+    assert not ledger.is_exhausted()
+    assert ledger.snapshot() == (0, clock.now)
+
+
 # ── config ────────────────────────────────────────────────────────
 
 def test_config_defaults_match_the_agreed_values():
@@ -136,6 +164,15 @@ def test_bad_cap_leaves_no_cap_and_stops_every_call(raw, tmp_path, clock):
     with pytest.raises(ab.BudgetExhausted) as info:
         ledger.check()
     assert "no monthly budget is configured" in info.value.reason
+
+
+@pytest.mark.parametrize("anchor", ["2026-02-30", "20261214", True, None])
+def test_invalid_explicit_anchor_rejects_global_config(monkeypatch, anchor):
+    fake = SimpleNamespace(global_settings={
+        "argus_budget": {"fixed_period_anchor": anchor, "monthly_usd": 10}})
+    monkeypatch.setitem(sys.modules, "pr_agent.config_loader", fake)
+    with pytest.raises(ab.InvalidBudgetPeriod, match="YYYY-MM-DD"):
+        ab.load_config()
 
 
 def test_missing_cap_stops_every_call(tmp_path, clock):

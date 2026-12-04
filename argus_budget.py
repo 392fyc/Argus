@@ -1,5 +1,5 @@
 """
-Argus monthly spend cap (Argus #49).
+Argus spend limit per budget period (Argus #49).
 
 Every LLM call Argus makes goes through LiteLLM's ``acompletion`` (PR-Agent's
 handler calls it, and so does the reply judge). This module wraps that one
@@ -39,7 +39,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time as wall_time, timedelta, timezone
 from functools import wraps
 
 from argus_events import emitter, EventType
@@ -47,6 +47,7 @@ from argus_events import emitter, EventType
 LEDGER_ENV = "ARGUS_BUDGET_PATH"
 DEFAULT_LEDGER_PATH = "/var/log/argus/budget.json"
 LEDGER_VERSION = 1
+FIXED_PERIOD_DAYS = 30
 _PATCH_MARKER = "_argus_budget_patch"
 MAX_NOTICE_ATTEMPTS = 3      # tries to post the "used up" comment per period
 NOTICE_RETRY_SECONDS = 120   # wait before another try after one that did not finish
@@ -137,6 +138,7 @@ class BudgetConfig:
     prices: tuple = _DEFAULT_PRICES
     # Charged when a successful call returns no usage, so it is never free.
     missing_usage_usd: float = 0.10
+    fixed_period_anchor: date | None = None
 
 
 def _positive_number(value, default):
@@ -159,10 +161,15 @@ def _lower_keys(mapping):
     return {str(k).lower(): v for k, v in dict(mapping).items()}
 
 
+class InvalidBudgetPeriod(ValueError):
+    """A configured period could not be used without risking a ledger reset."""
+
+
 def parse_config(raw) -> BudgetConfig:
     """Build a BudgetConfig from the ``[argus_budget]`` table; bad values fall
     back to the defaults (the cap stays in force rather than turning off). A
-    missing or invalid ``monthly_usd`` leaves no cap set, which stops every call."""
+    missing or invalid ``monthly_usd`` leaves no cap set, which stops every call.
+    An invalid explicit fixed-period anchor is rejected."""
     defaults = BudgetConfig()
     if not raw:
         return defaults
@@ -171,6 +178,15 @@ def parse_config(raw) -> BudgetConfig:
     if isinstance(reset_day, bool) or not isinstance(reset_day, int) or not 1 <= reset_day <= 28:
         print(f"[Argus Budget] invalid reset_day {reset_day!r}; using {defaults.reset_day}")
         reset_day = defaults.reset_day
+    anchor = None
+    if "fixed_period_anchor" in raw:
+        value = raw["fixed_period_anchor"]
+        try:
+            anchor = date.fromisoformat(value)
+        except (TypeError, ValueError) as exc:
+            raise InvalidBudgetPeriod("fixed_period_anchor must be a YYYY-MM-DD string") from exc
+        if anchor.isoformat() != value:
+            raise InvalidBudgetPeriod("fixed_period_anchor must be a YYYY-MM-DD string")
     tz = raw.get("timezone", defaults.timezone)
     if not isinstance(tz, str) or not tz.strip():
         tz = defaults.timezone
@@ -193,6 +209,7 @@ def parse_config(raw) -> BudgetConfig:
         monthly_usd=monthly,
         reset_day=reset_day,
         timezone=tz.strip(),
+        fixed_period_anchor=anchor,
         prices=tuple(prices) or defaults.prices,
         missing_usage_usd=_non_negative_number(
             raw.get("missing_usage_usd"), defaults.missing_usage_usd),
@@ -206,6 +223,9 @@ def load_config() -> BudgetConfig:
     try:
         from pr_agent.config_loader import global_settings
         return parse_config(global_settings.get("argus_budget"))
+    except InvalidBudgetPeriod:
+        # Starting with calendar-month defaults could roll over a fixed-period ledger early.
+        raise
     except Exception as e:
         print(f"[Argus Budget] settings unavailable ({e}); using defaults")
         return BudgetConfig()
@@ -226,12 +246,19 @@ def _resolve_tz(name):
 def period_bounds(now: datetime, config: BudgetConfig):
     """Return (start, next_reset) of the budget period containing ``now``.
 
-    A period starts at 00:00 on ``reset_day`` in the configured timezone and
-    lasts until the same moment of the next month. At 00:00 on the reset day
-    itself a new period has already begun.
+    Boundaries are at local midnight. With a fixed anchor they fall every
+    30 local dates from the anchor, including dates before it. Otherwise they
+    fall on ``reset_day`` of each month. The boundary belongs to the new period.
     """
     tz = _resolve_tz(config.timezone)
     local = now.astimezone(tz)
+    if config.fixed_period_anchor is not None:
+        today = local.date()
+        days_since_anchor = (today - config.fixed_period_anchor).days
+        start = today - timedelta(days=days_since_anchor % FIXED_PERIOD_DAYS)
+        next_reset = start + timedelta(days=FIXED_PERIOD_DAYS)
+        return (datetime.combine(start, wall_time.min, tzinfo=tz),
+                datetime.combine(next_reset, wall_time.min, tzinfo=tz))
     year, month = local.year, local.month
     if local.day < config.reset_day:
         year, month = (year - 1, 12) if month == 1 else (year, month - 1)
