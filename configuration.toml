@@ -420,12 +420,12 @@ max_ai_timeout = 900                          # seconds; the lower bound is 60
 reasoning_efforts = ["low", "medium", "high"] # values --config.reasoning_effort may take
 
 [argus_budget]
-# Monthly spend cap (argus_budget.py). A period starts at 00:00 on reset_day in
-# the given timezone and ends at the same moment of the next month.
+# The primary spend cap applies to 30-day periods starting at local midnight
+# on fixed_period_anchor and every 30 days relative to that date.
 # The cap itself (monthly_usd) is not set here: this repository is public, so
 # the owner sets ARGUS_BUDGET__MONTHLY_USD in the deployment host's .env
 # (Argus #65). Without it no model call is made.
-reset_day = 15           # 1-28
+fixed_period_anchor = "2026-12-14"
 timezone = "Asia/Tokyo"
 # Charged when a successful call returns no token usage, so a call is never free.
 missing_usage_usd = 0.10
