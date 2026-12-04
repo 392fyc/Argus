@@ -1,5 +1,5 @@
 """
-Argus monthly spend cap (Argus #49).
+Argus spend limit per budget period (Argus #49).
 
 Every LLM call Argus makes goes through LiteLLM's ``acompletion`` (PR-Agent's
 handler calls it, and so does the reply judge). This module wraps that one
@@ -168,7 +168,8 @@ class InvalidBudgetPeriod(ValueError):
 def parse_config(raw) -> BudgetConfig:
     """Build a BudgetConfig from the ``[argus_budget]`` table; bad values fall
     back to the defaults (the cap stays in force rather than turning off). A
-    missing or invalid ``monthly_usd`` leaves no cap set, which stops every call."""
+    missing or invalid ``monthly_usd`` leaves no cap set, which stops every call.
+    An invalid explicit fixed-period anchor is rejected."""
     defaults = BudgetConfig()
     if not raw:
         return defaults

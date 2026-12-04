@@ -334,7 +334,7 @@ apply_patch()
 from patch_reasoning import apply_patch as apply_reasoning_patch
 apply_reasoning_patch()
 
-# Monthly spend cap. Applied after the reasoning patch so it wraps outermost:
+# Period spend cap. Applied after the reasoning patch so it wraps outermost:
 # it checks the budget before any model call and prices the response after it.
 from argus_budget import apply_patch as apply_budget_patch
 apply_budget_patch()
