@@ -1,10 +1,16 @@
 [CmdletBinding()]
 param(
   [Parameter(Mandatory = $true, Position = 0)]
-  [ValidateSet("add", "commit", "push", "sync", "abort-sync", "fast-forward")]
+  [ValidateSet("add", "commit", "push", "sync", "pull", "merge", "abort-sync", "fast-forward", "retire-worktree")]
   [string]$Action,
 
+  # The alias keeps the short form -m unambiguous now that -MessageFile also starts with -m.
+  [Alias("m")]
   [string]$Message,
+
+  [string]$MessageFile,
+
+  [string]$WorktreePath,
 
   [Parameter(ValueFromRemainingArguments = $true)]
   [string[]]$Arguments
@@ -64,13 +70,19 @@ function Get-IntegrationBranch {
   $branch = "master"
   if (Test-Path -LiteralPath $configPath) {
     try {
-      $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+      $raw = Get-Content -LiteralPath $configPath -Raw
+      $config = $raw | ConvertFrom-Json
     } catch {
       throw "Unable to read .mercury/config.json."
     }
-    if ($config.PSObject.Properties.Name -contains "params" -and $null -ne $config.params -and
-        $config.params.PSObject.Properties.Name -contains "integration_branch") {
-      $branch = [string]$config.params.integration_branch
+    # pwsh 7 unwraps a one-element top-level list, so the text itself must open an object.
+    if ("$raw".TrimStart().StartsWith('{') -eq $false -or $config -isnot [System.Management.Automation.PSCustomObject]) {
+      throw "Unable to read .mercury/config.json: its top level is not a JSON object."
+    }
+    $paramsProperty = $config.PSObject.Properties["params"]
+    if ($null -ne $paramsProperty -and $paramsProperty.Value -is [pscustomobject]) {
+      $branchProperty = $paramsProperty.Value.PSObject.Properties["integration_branch"]
+      if ($null -ne $branchProperty) { $branch = [string]$branchProperty.Value }
     }
   }
   if ($branch -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $branch -match '\.\.' -or $branch.EndsWith('/')) {
@@ -129,11 +141,22 @@ function Assert-PushTargets {
     }
     $dryArgs += $arg
   }
+  if ($copyNext) {
+    # The last argument is an option that needs a value. Git would read the --no-verify added below as that value and
+    # the dry run would run the pre-push hook; the real push fails on the missing value anyway, so say it now (#775).
+    throw "Push option '$($PushArgs[-1])' needs a value; nothing was pushed."
+  }
   # --no-verify comes after the caller's arguments so that a --verify among them cannot run the hook a second time;
   # with "--" refused above, everything after the arguments is still read as an option.
   $output = @(Invoke-Utf8Native "git" (@("-C", $repoRoot, "push", "--dry-run", "--porcelain") + $dryArgs + @("--no-verify")) -WithStderr)
   $dryExit = $LASTEXITCODE
   $protected = @(@("develop", "main", "master") + @(Get-IntegrationBranch) | Select-Object -Unique)
+  # The remote's default branch as the clone records it, as guard.ps1 protects it (#832). Whether --quiet leaves
+  # a clone with no origin/HEAD free of stderr output is unverified; the command's exit status is checked below.
+  $remoteHead = Invoke-Utf8Native "git" @("-C", $repoRoot, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+  if ($LASTEXITCODE -eq 0 -and "$remoteHead".Trim() -match '^origin/(.+)$') {
+    $protected = @($protected + $Matches[1] | Select-Object -Unique)
+  }
   $updates = 0
   foreach ($line in $output) {
     $fields = "$line" -split "`t"
@@ -274,8 +297,46 @@ function Assert-CommitMessage {
   param([string]$CommitMessage)
 
   if ([string]::IsNullOrWhiteSpace($CommitMessage)) {
-    throw "Commit message is required. Use -Message `"type(TASK-id): summary`"."
+    throw "Commit message is required. Use -Message `"type(TASK-id): summary`" or -MessageFile <path>."
   }
+}
+
+function Read-CommitMessageFile {
+  # A multi-line message comes from a file, read as UTF-8 (a byte order mark is dropped). The caller passes it to the
+  # same check as -Message and to git through a UTF-8 copy in the Git directory, so the console code page never
+  # touches it.
+  param([string]$Path)
+
+  # A relative path is read from the work tree this script guards, like the paths given to add, not from the caller's
+  # current directory: a session in another checkout must not commit a same-named file from there.
+  # On Windows "C:msg.txt" and "\msg.txt" count as rooted yet still depend on the caller's current drive or directory,
+  # so they are refused: give a fully qualified path or one relative to the work tree.
+  $onWindows = $PSVersionTable.PSEdition -eq "Desktop" -or $IsWindows
+  if ($onWindows -and ($Path -match '^[A-Za-z]:(?![\\/])' -or $Path -match '^[\\/](?![\\/])')) {
+    throw "Commit message file path depends on the current drive: $Path. Give a full path or one relative to the work tree."
+  }
+  $full = if ([System.IO.Path]::IsPathRooted($Path)) { $Path } else { Join-Path $repoRoot $Path }
+  if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+    throw "Commit message file not found: $Path (looked for $full; a relative path is taken from the work tree root)"
+  }
+  # Read the raw bytes, drop only a UTF-8 byte order mark, and decode strictly: bytes that are not valid UTF-8 (a file
+  # saved in a legacy ANSI code page, or UTF-16) are refused instead of being replaced with U+FFFD. ReadAllText is not
+  # used because it detects any byte order mark and then decodes with a lenient decoder of its own.
+  $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $full).Path)
+  $start = if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { 3 } else { 0 }
+  try {
+    $text = [System.Text.UTF8Encoding]::new($false, $true).GetString($bytes, $start, $bytes.Length - $start)
+  } catch [System.Text.DecoderFallbackException] {
+    throw "Commit message file is not valid UTF-8: $Path. Save it as UTF-8 and retry."
+  }
+  if ([string]::IsNullOrWhiteSpace($text)) {
+    throw "Commit message file is empty: $Path"
+  }
+  if ($text.Contains([char]0)) {
+    # UTF-16 without a byte order mark can decode as UTF-8 when its text is ASCII: every other byte is NUL.
+    throw "Commit message file is not valid UTF-8: $Path. Save it as UTF-8 and retry."
+  }
+  return $text
 }
 
 function Assert-HasStagedChanges {
@@ -290,7 +351,7 @@ function Assert-HasStagedChanges {
   }
 }
 
-function Test-GitPath {
+function Get-GitPath {
   param([string]$Name)
 
   $path = Invoke-Utf8Native "git" @("-C", $repoRoot, "rev-parse", "--git-path", $Name)
@@ -300,7 +361,134 @@ function Test-GitPath {
   if (-not [System.IO.Path]::IsPathRooted($path)) {
     $path = Join-Path $repoRoot $path
   }
-  return (Test-Path -LiteralPath $path)
+  return $path
+}
+
+function Test-GitPath {
+  param([string]$Name)
+
+  return (Test-Path -LiteralPath (Get-GitPath -Name $Name))
+}
+
+# The merge that sync, pull or merge left uncommitted is remembered by its MERGE_HEAD, so that abort-sync abandons only
+# a merge this script started. A stale record is harmless: it is compared with the merge actually in progress.
+$mergeRecordName = "mercury-git-safe-merge"
+
+function Get-MergeHeads {
+  if (-not (Test-GitPath -Name "MERGE_HEAD")) { return @() }
+  return @(Get-Content -LiteralPath (Get-GitPath -Name "MERGE_HEAD") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
+}
+
+function Save-MergeRecord {
+  $heads = @(Get-MergeHeads)
+  if ($heads.Count -eq 1) {
+    [System.IO.File]::WriteAllText((Get-GitPath -Name $mergeRecordName), $heads[0])
+  }
+}
+
+function Test-RemoteBranch {
+  # True when origin has the branch, false when it has not; throws when origin cannot be read. Read through
+  # Invoke-Utf8Native -WithStderr: under Windows PowerShell 5.1 a redirected stderr line would otherwise stop the script.
+  param([string]$Name)
+
+  $null = Invoke-Utf8Native "git" @("-C", $repoRoot, "ls-remote", "--exit-code", "--heads", "origin", "refs/heads/$Name") -WithStderr
+  if ($LASTEXITCODE -eq 0) { return $true }
+  if ($LASTEXITCODE -eq 2) { return $false }
+  throw "Unable to read origin (git ls-remote exit $LASTEXITCODE). Nothing was changed."
+}
+
+function Get-RemoteDefaultBranch {
+  # The branch origin's HEAD points at, read from origin itself (the local refs/remotes/origin/HEAD can be stale or
+  # absent). Throws when origin cannot be read or names no default branch.
+  $lines = @(Invoke-Utf8Native "git" @("-C", $repoRoot, "ls-remote", "--symref", "origin", "HEAD") -WithStderr)
+  if ($LASTEXITCODE -ne 0) {
+    throw "Unable to read origin (git ls-remote exit $LASTEXITCODE). Nothing was changed."
+  }
+  foreach ($line in $lines) {
+    if ("$line" -cmatch '^ref: refs/heads/(\S+)\s+HEAD$') { return $Matches[1] }
+  }
+  throw "origin does not name a default branch. Nothing was changed."
+}
+
+function Get-NulSeparated {
+  # The entries of a `-z` listing: names arrive unquoted, whatever characters they hold.
+  param([string[]]$GitArgs)
+
+  $raw = (@(Invoke-Utf8Native "git" $GitArgs) -join "`n")
+  if ($LASTEXITCODE -ne 0) {
+    throw "git command failed: git $($GitArgs -join ' ')"
+  }
+  return @($raw.Split([char]0) | Where-Object { $_ -ne "" })
+}
+
+function Assert-NoLocalFileInTheWay {
+  # Git refuses a merge that would overwrite an untracked file, except an ignored one: a true merge replaces it
+  # silently, and --no-overwrite-ignore only covers fast-forwards. So before a merge, the paths the other side has and
+  # HEAD lacks are compared with the files Git itself lists as untracked, ignored ones included. Asking Git, not the
+  # disk, keeps a tracked file out of it: on a case-insensitive file system a rename that only changes case would
+  # otherwise look like a file in the way.
+  param([string]$Ref, [string]$Label)
+
+  $added = @(Get-NulSeparated -GitArgs @("-C", $repoRoot, "diff", "-z", "--name-only", "--no-renames", "--diff-filter=A", "HEAD", $Ref))
+  if ($added.Count -eq 0) { return }
+  # Only the top-level entries the other side adds under need listing; that keeps large ignored trees elsewhere out.
+  # Exact, case-sensitive de-duplication: `Sort-Object -Unique` treats `Build` and `build` as one name, and where
+  # they are two folders the dropped one would go unlisted.
+  $topSet = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::Ordinal)
+  foreach ($path in $added) { [void]$topSet.Add($path.Split("/")[0]) }
+  $tops = @($topSet)
+  $local = @(Get-NulSeparated -GitArgs (@("--literal-pathspecs", "-C", $repoRoot, "ls-files", "-z", "--others", "--") + $tops))
+  if ($local.Count -eq 0) { return }
+  $comparer = if ([System.IO.Path]::DirectorySeparatorChar -eq "\") { [System.StringComparer]::OrdinalIgnoreCase } else { [System.StringComparer]::Ordinal }
+  $files = New-Object "System.Collections.Generic.HashSet[string]" ($comparer)
+  $folders = New-Object "System.Collections.Generic.HashSet[string]" ($comparer)
+  foreach ($path in $local) {
+    [void]$files.Add($path)
+    $cut = $path.LastIndexOf("/")
+    while ($cut -gt 0) {
+      if (-not $folders.Add($path.Substring(0, $cut))) { break }
+      $cut = $path.LastIndexOf("/", $cut - 1)
+    }
+  }
+  $inTheWay = New-Object "System.Collections.Generic.List[string]"
+  foreach ($path in $added) {
+    # The same path, a local file where the other side needs a folder, or a local folder where it needs a file.
+    $hit = $files.Contains($path) -or $folders.Contains($path)
+    $cut = $path.LastIndexOf("/")
+    while (-not $hit -and $cut -gt 0) {
+      $hit = $files.Contains($path.Substring(0, $cut))
+      $cut = $path.LastIndexOf("/", $cut - 1)
+    }
+    if ($hit) { $inTheWay.Add($path) }
+  }
+  if ($inTheWay.Count -gt 0) {
+    $shown = (@($inTheWay) | Select-Object -First 10) -join ", "
+    throw "Merging $Label would overwrite local files that are not tracked here: $shown. Move them aside first. Nothing was changed."
+  }
+}
+
+function Complete-GuardedMerge {
+  # Merge $Ref into the current branch without committing, and report under the action's name.
+  param([string]$Ref, [string]$Label, [string]$Verb)
+
+  Assert-NoLocalFileInTheWay -Ref $Ref -Label $Label
+  & git -C $repoRoot merge --no-ff --no-commit --no-autostash --no-overwrite-ignore $Ref
+  $mergeExit = $LASTEXITCODE
+  Save-MergeRecord
+  $unmerged = @(git -C $repoRoot diff --name-only --diff-filter=U)
+  if ($unmerged.Count -gt 0) {
+    Write-Output "$Verb=conflicts"
+    $unmerged | ForEach-Object { Write-Output "conflict: $_" }
+    Write-Output "Resolve each file keeping the intent of both sides, stage it with git-safe add, review the result, run guard.ps1 mark-review, then git-safe commit."
+    Write-Output "If the conflicts cannot be resolved, git-safe abort-sync abandons the merge and restores the branch (everything staged since the merge began is discarded)."
+    exit 1
+  }
+  if ($mergeExit -ne 0 -or -not (Test-GitPath -Name "MERGE_HEAD")) {
+    throw "git merge of $Label failed (exit $mergeExit)."
+  }
+  Write-Output "$Verb=merged"
+  Write-Output "The merge is staged but not committed: review it, run guard.ps1 mark-review, then git-safe commit."
+  exit 0
 }
 
 function Assert-NoOperationInProgress {
@@ -315,13 +503,18 @@ function Assert-NoOperationInProgress {
 
 function Assert-ReadyToSync {
   # Every state that a merge would mix into, or that a merge would leave half done, is refused before anything changes.
-  Assert-NoOperationInProgress -Command "sync"
+  param([string]$Command = "sync")
+  Assert-NoOperationInProgress -Command $Command
   $changes = git -C $repoRoot status --porcelain --untracked-files=no
   if ($LASTEXITCODE -ne 0) {
     throw "Unable to inspect the working tree."
   }
   if (-not [string]::IsNullOrWhiteSpace(($changes -join ""))) {
-    throw "The branch has staged or unstaged changes. Commit them through git-safe, or set them aside, before git-safe sync."
+    # Where Git cannot refresh the index (for example a sandbox user who does not own the worktree), a file whose
+    # content did not change can still be listed. The hint applies only to a file changed in the work tree alone
+    # (status " M"): for a file with staged changes, git-safe add could undo them (for example a staged removal).
+    $listed = (@($changes) | Select-Object -First 10 | ForEach-Object { "[$("$_".Substring(0, 2))] $("$_".Substring(3))" }) -join "; "
+    throw "The branch has staged or unstaged changes ($listed). Commit them through git-safe, or set them aside, before git-safe $Command. A file marked [ M] (changed in the work tree only) whose git diff shows no content change can be staged with git-safe add, then run git-safe $Command again; a file still listed after that has a real change."
   }
 }
 
@@ -330,7 +523,150 @@ function Build-PushCommandText {
   return ("git push " + ($PushArgs -join " ")).Trim()
 }
 
+if ($PSBoundParameters.ContainsKey("MessageFile") -and $Action -ne "commit") {
+  throw "-MessageFile is valid only with the commit action."
+}
+
+if ($PSBoundParameters.ContainsKey("WorktreePath") -and $Action -ne "retire-worktree") {
+  throw "-WorktreePath is valid only with retire-worktree."
+}
+
 switch ($Action) {
+  "retire-worktree" {
+    if (@($Arguments).Count -ne 3 -or $Message) {
+      throw "Use retire-worktree <branch> <full-head> <merged-pr> [-WorktreePath <absolute-path>] after the owner releases it."
+    }
+    $branch, $head, $number = $Arguments
+    if ($branch -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or
+        $head -cnotmatch '^([0-9a-f]{40}|[0-9a-f]{64})$' -or $number -notmatch '^[1-9][0-9]*$') {
+      throw "Retirement requires a plain branch, full commit ID, and merged PR number."
+    }
+    $callerPath = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+
+    function Confirm-BranchTip {
+      $tip = Invoke-Utf8Native "git" @("-C", $repoRoot, "rev-parse", "--verify", "refs/heads/$branch")
+      if ($LASTEXITCODE -ne 0 -or "$tip".Trim() -cne $head) {
+        throw "The branch no longer has the released tip. Keep the branch."
+      }
+    }
+
+    function Stop-RetirementAudit([string]$Reason) {
+      # Avoid PowerShell's exception dump and never print the raw report, paths or stderr.
+      [Console]::Error.WriteLine("Retirement audit before $stage ($python, exit $auditExit): $Reason. Preserve remaining work.")
+      exit 1
+    }
+
+    # Resolve once for all checks. On Windows OS may be missing and python3 may be a Store alias.
+    $stage = if ($WorktreePath) { "worktree removal" } else { "branch deletion" }
+    $auditExit = "unavailable"
+    $candidates = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { "python" } else { "python3", "python" }
+    foreach ($python in $candidates) {
+      $exe = Get-Command $python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($exe) { break }
+    }
+    if (!$exe) { Stop-RetirementAudit "launch failed (command not found)" }
+
+    function Confirm-Retirement([string]$ExpectedPath) {
+      $stage = if ($ExpectedPath) { "worktree removal" } else { "branch deletion" }
+      $auditExit = "unavailable"
+      $audit = Join-Path $scriptDir "worktree_audit.py"
+      $auditArgs = @("-B", $audit, "--json", "--guard", "--released", $branch, $head, $number)
+      if ($ExpectedPath) { $auditArgs += @("--released-path", $ExpectedPath, "--caller-path", $callerPath) }
+      Push-Location -LiteralPath $repoRoot
+      try {
+        # Only stdout carries the audit protocol. Never retry a failed check with a different interpreter.
+        $PSNativeCommandUseErrorActionPreference = $false
+        # Windows PowerShell 5.1 treats redirected native stderr as a terminating error under Stop.
+        $ErrorActionPreference = "SilentlyContinue"
+        $raw = Invoke-Utf8Native $exe.Path $auditArgs
+        $auditExit = $LASTEXITCODE
+      } catch {
+        Stop-RetirementAudit "launch failed"
+      } finally {
+        $ErrorActionPreference = "Stop"
+        Pop-Location
+      }
+
+      $json = $raw -join [Environment]::NewLine
+      if ($auditExit -eq 0) {
+        # ConvertFrom-Json accepts duplicate keys and, on some hosts, trailing commas.
+        # Require a single exact success record for the operation we requested.
+        $expected = if ($ExpectedPath) { '{"retire":"worktree"}' } else { '{"retire":"branch"}' }
+        if (![string]::Equals($json, $expected, [StringComparison]::Ordinal)) {
+          Stop-RetirementAudit "invalid JSON success record"
+        }
+        return
+      }
+
+      $reason = if (!$json) { "nonzero exit without audit output" } else { "nonzero exit" }
+      if ($auditExit -eq 2) {
+        switch -CaseSensitive ($json) {
+          '{"error":"arguments"}'   { $reason = "invalid audit arguments" }
+          '{"error":"unavailable"}' { $reason = "audit inventory unavailable" }
+          '{"error":"branch-changed"}'       { $reason = "local branch changed during the PR lookup" }
+          '{"error":"registration-changed"}' { $reason = "worktree registration or tip changed during the PR lookup" }
+          '{"error":"wrong-checkout"}'       { $reason = "retirement requires the main checkout" }
+          '{"error":"no-checkout"}'          { $reason = "main checkout unavailable" }
+          '{"error":"git-overrides"}'        { $reason = "inherited Git overrides" }
+          '{"error":"deadline"}'             { $reason = "inventory deadline reached" }
+          '{"error":"configuration"}'        { $reason = "invalid or unreadable configuration" }
+          '{"error":"linked"}'               { $reason = "linked or reparse path" }
+          '{"error":"worktree-root"}'        { $reason = "worktree root not inspectable" }
+          '{"error":"ownership"}'            { $reason = "task ownership not inspectable" }
+          '{"error":"git"}'                  { $reason = "Git command failed or timed out" }
+          '{"error":"mismatch"}'    { $reason = "release target mismatch" }
+        }
+      }
+      # Parsing a refusal can only select a fixed diagnostic. Never expose the raw parser exception.
+      if ($auditExit -eq 1 -and $json) {
+        try {
+          $reported = ($json | ConvertFrom-Json -ErrorAction Stop).entries[0].reason
+          foreach ($safe in @(
+            "Git worktree is locked or prunable", "worktree path differs from the recorded release",
+            "Leave the released worktree and its subdirectories before retiring it.",
+            "worktree contains changes or ignored content", "worktree changes appeared during revalidation",
+            "conflicting owner markers", "released worktree registration disappeared", "Git operation in progress",
+            "branch/checkout association changed or is ambiguous", "worktree identity changed or differs from Git's registration",
+            "PR state unknown", "open PR", "noncanonical worktree", "linked or reparse path",
+            "cannot verify the caller's working directory", "noncanonical task worktree or .worktrees directory",
+            "could not inspect worktree paths", "worktree path check timed out", "untracked or changed symlink",
+            "could not inspect a submodule path", "could not read indexed symlink targets",
+            "checked-out submodule; use the project's verified submodule cleanup",
+            "submodule repository data; use the project's verified submodule cleanup",
+            "worktree index has skip-worktree entries; cleanliness cannot be verified",
+            "worktree index has assume-unchanged entries; cleanliness cannot be verified",
+            "worktree index has assume-unchanged and skip-worktree entries; cleanliness cannot be verified",
+            "release tip does not match the local branch", "default branch could not be verified on GitHub",
+            "no matching merged PR for the released tip and an allowed base branch", "protected branch"
+          )) {
+            if ($reported -is [string] -and $safe -ceq $reported) { $reason = $safe.TrimEnd("."); break }
+          }
+        } catch { $reason = "nonzero exit without a valid refusal report" }
+      }
+      Stop-RetirementAudit $reason
+    }
+
+    if ($WorktreePath) {
+      Confirm-Retirement $WorktreePath
+      Invoke-Git -GitArgs @("-C", $repoRoot, "worktree", "remove", "--", $WorktreePath)
+      if (Test-Path -LiteralPath $WorktreePath) {
+        throw "The worktree path remains after Git removal. Keep the branch and inspect the remaining path."
+      }
+    }
+
+    Confirm-Retirement
+    Confirm-BranchTip
+    $deleted = Invoke-Utf8Native "git" @("-C", $repoRoot, "branch", "-d", "--", $branch) -WithStderr
+    $deleteExit = $LASTEXITCODE
+    $deleted | Write-Output
+    if ($deleteExit -ne 0) {
+      # Squash/rebase: repeat the PR and tip checks after Git refuses its normal fast-forward check.
+      Confirm-Retirement
+      Confirm-BranchTip
+      Invoke-Git -GitArgs @("-C", $repoRoot, "branch", "-D", "--", $branch)
+    }
+    exit 0
+  }
   "add" {
     Invoke-Guard -GuardAction "pre-stage"
     Assert-ExplicitPaths -Paths $Arguments
@@ -339,11 +675,50 @@ switch ($Action) {
     exit 0
   }
   "commit" {
+    $fromFile = $PSBoundParameters.ContainsKey("MessageFile")
+    if ($fromFile -eq $PSBoundParameters.ContainsKey("Message")) {
+      throw "Give exactly one of -Message and -MessageFile."
+    }
+    if ($fromFile) {
+      if ([string]::IsNullOrWhiteSpace($MessageFile)) {
+        throw "-MessageFile needs a path."
+      }
+      $Message = Read-CommitMessageFile -Path $MessageFile
+    }
     Assert-CommitMessage -CommitMessage $Message
     Invoke-Guard -GuardAction "pre-commit"
     Assert-HasStagedChanges
-    $gitArgs = @("-C", $repoRoot, "commit", "-m", $Message)
-    Invoke-Git -GitArgs $gitArgs
+    if ($fromFile) {
+      # A copy of its own per call (a new GUID name, created only if absent), so neither the input file nor a
+      # concurrent call's copy is ever overwritten or removed; only the copy this call created is deleted.
+      $messageCopy = Get-GitPath -Name ("mercury-commit-message-" + [guid]::NewGuid().ToString("N"))
+      $created = $false
+      try {
+        $stream = [System.IO.File]::Open($messageCopy, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+        $created = $true
+        try {
+          $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($Message)
+          $stream.Write($bytes, 0, $bytes.Length)
+        } finally {
+          $stream.Dispose()
+        }
+        # The bytes are UTF-8, so the commit is recorded as UTF-8 whatever i18n.commitEncoding the repository sets;
+        # otherwise Git would label UTF-8 bytes with another encoding and readers would decode them wrongly.
+        Invoke-Git -GitArgs @("-C", $repoRoot, "-c", "i18n.commitEncoding=UTF-8", "commit", "-F", $messageCopy)
+      } finally {
+        if ($created) { Remove-Item -LiteralPath $messageCopy -ErrorAction SilentlyContinue }
+      }
+    } else {
+      Invoke-Git -GitArgs @("-C", $repoRoot, "-c", "i18n.commitEncoding=UTF-8", "commit", "-m", $Message)
+    }
+    try {
+      if (-not (Test-GitPath -Name "MERGE_HEAD")) {
+        # The merge this script started, if any, is concluded: its record must not outlive it.
+        Remove-Item -LiteralPath (Get-GitPath -Name $mergeRecordName) -ErrorAction SilentlyContinue
+      }
+    } catch {
+      # Housekeeping only: a commit that succeeded is never reported as failed over it.
+    }
     try {
       Invoke-Guard -GuardAction "clear-review"
     } catch {
@@ -353,7 +728,24 @@ switch ($Action) {
   }
   "push" {
     if (-not $Arguments -or $Arguments.Count -eq 0) {
-      throw "Provide explicit push arguments. Example: powershell -ExecutionPolicy Bypass -File $PSCommandPath push origin feature/TASK-123"
+      # Without arguments, push the current branch only when its upstream is the branch of the same name on its
+      # remote; the push is then spelled out as "<remote> <branch>" and checked like any explicit push. Anything
+      # else needs explicit arguments.
+      $headRef = "$(Invoke-Utf8Native "git" @("-C", $repoRoot, "symbolic-ref", "--quiet", "HEAD"))".Trim()
+      $current = if ($headRef.StartsWith("refs/heads/")) { $headRef.Substring(11) } else { "" }
+      $upRemote = ""
+      $upstream = ""
+      if ($current) {
+        $upRemote = "$(Invoke-Utf8Native "git" @("-C", $repoRoot, "config", "--get", "branch.$current.remote"))".Trim()
+        # The same full name as "git rev-parse --symbolic-full-name @{upstream}", but empty instead of an error on
+        # stderr when there is none (Windows PowerShell 5.1 can stop the script on native stderr).
+        $upstream = "$(Invoke-Utf8Native "git" @("-C", $repoRoot, "for-each-ref", "--format=%(upstream)", "refs/heads/$current"))".Trim()
+      }
+      if (-not $upRemote -or $upstream -cne "refs/remotes/$upRemote/$current") {
+        throw "Provide explicit push arguments (this branch has no upstream of the same name). Example: powershell -ExecutionPolicy Bypass -File $PSCommandPath push -u origin feature/TASK-123"
+      }
+      $Arguments = @($upRemote, $current)
+      Write-Output "push: no arguments given; pushing '$current' to its upstream of the same name."
     }
 
     $pushCommand = Build-PushCommandText -PushArgs $Arguments
@@ -379,49 +771,128 @@ switch ($Action) {
       Write-Output "sync=up-to-date"
       exit 0
     }
-    & git -C $repoRoot merge --no-ff --no-commit $trunkRef
-    $mergeExit = $LASTEXITCODE
-    $unmerged = @(git -C $repoRoot diff --name-only --diff-filter=U)
-    if ($unmerged.Count -gt 0) {
-      Write-Output "sync=conflicts"
-      $unmerged | ForEach-Object { Write-Output "conflict: $_" }
-      Write-Output "Resolve each file keeping the intent of both sides, stage it with git-safe add, review the result, run guard.ps1 mark-review, then git-safe commit."
-      Write-Output "If the conflicts cannot be resolved, git-safe abort-sync abandons the merge and restores the branch (everything staged since the merge began is discarded)."
-      exit 1
+    Complete-GuardedMerge -Ref $trunkRef -Label "origin/$trunk" -Verb "sync"
+  }
+  "pull" {
+    # Bring the current task branch up to origin/<the same branch> (#783): commits that reached the remote branch
+    # without passing through this worktree, such as a helper pull request merged into it or a second session's push.
+    # A fast-forward when this branch has no commits of its own; otherwise a merge left uncommitted, concluded like sync.
+    if (($Arguments -and $Arguments.Count -gt 0) -or -not [string]::IsNullOrEmpty($Message)) {
+      throw "git-safe pull takes no arguments: it always brings the current task branch up to the branch of the same name on origin."
     }
-    if ($mergeExit -ne 0 -or -not (Test-GitPath -Name "MERGE_HEAD")) {
-      throw "git merge of origin/$trunk failed (exit $mergeExit)."
+    Invoke-Guard -GuardAction "pre-stage"
+    Assert-ReadyToSync -Command "pull"
+    $branch = "$(git -C $repoRoot symbolic-ref --quiet --short HEAD)".Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($branch)) {
+      throw "git-safe pull needs a checked-out task branch."
     }
-    Write-Output "sync=merged"
-    Write-Output "The merge is staged but not committed: review it, run guard.ps1 mark-review, then git-safe commit."
-    exit 0
+    $remoteRef = "refs/remotes/origin/$branch"
+    if (-not (Test-RemoteBranch -Name $branch)) {
+      throw "origin has no branch '$branch'; there is nothing to pull. Nothing was changed."
+    }
+    Invoke-Git -GitArgs @("-C", $repoRoot, "fetch", "--no-tags", "--no-recurse-submodules", "origin", "+refs/heads/${branch}:$remoteRef")
+    $before = (git -C $repoRoot rev-parse HEAD).Trim()
+    $target = (git -C $repoRoot rev-parse $remoteRef).Trim()
+    & git -C $repoRoot merge-base --is-ancestor $remoteRef HEAD
+    if ($LASTEXITCODE -eq 0) {
+      Write-Output "pull=up-to-date"
+      Write-Output "head=$before"
+      exit 0
+    }
+    & git -C $repoRoot merge-base --is-ancestor HEAD $remoteRef
+    if ($LASTEXITCODE -eq 0) {
+      # --no-autostash: with merge.autoStash set, Git would stash local changes, move HEAD and possibly leave them stashed.
+      & git -C $repoRoot merge --ff-only --no-autostash --no-overwrite-ignore --quiet $remoteRef
+      if ($LASTEXITCODE -ne 0 -or (git -C $repoRoot rev-parse HEAD).Trim() -ne $target) {
+        throw "The fast-forward to origin/$branch was refused, usually because it would overwrite an untracked or ignored local file. HEAD was not moved; check git status."
+      }
+      Write-Output "pull=fast-forwarded"
+      Write-Output "from=$before"
+      Write-Output "head=$target"
+      exit 0
+    }
+    # Both sides have commits (also after the remote branch was rewritten): stop as a merge for review.
+    Complete-GuardedMerge -Ref $remoteRef -Label "origin/$branch" -Verb "pull"
+  }
+  "merge" {
+    # Merge another task branch into the current one (#783), for example a helper branch whose work belongs in this
+    # task: `merge <branch>` takes the local branch, `merge origin/<branch>` fetches and takes the remote one. Never
+    # committed here; concluded like sync. The trunk comes in through sync, this branch's own remote through pull.
+    if (-not [string]::IsNullOrEmpty($Message) -or -not $Arguments -or $Arguments.Count -ne 1) {
+      throw "git-safe merge takes exactly one argument: <branch> for a local task branch, or origin/<branch> for one on origin."
+    }
+    $source = [string]$Arguments[0]
+    if ($source -cnotmatch '^(origin/)?[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*\z' -or $source.Contains("..") -or $source.EndsWith(".lock")) {
+      throw "git-safe merge takes a plain branch name (letters, digits, '.', '_', '-', '/'), optionally prefixed with origin/."
+    }
+    Invoke-Guard -GuardAction "pre-stage"
+    Assert-ReadyToSync -Command "merge"
+    $trunk = Get-IntegrationBranch
+    $branch = "$(git -C $repoRoot symbolic-ref --quiet --short HEAD)".Trim()
+    $fromOrigin = $source.StartsWith("origin/")
+    $name = if ($fromOrigin) { $source.Substring(7) } else { $source }
+    if (@("develop", "main", "master", $trunk) -contains $name) {
+      # One protected branch may come in (#793): origin's default branch when the project integrates elsewhere, so a
+      # pull request that releases the integration branch into the default branch can take in what only the default
+      # branch has. Only the copy on origin, and only when origin itself names that branch as its default.
+      $defaultBranch = if ($fromOrigin -and $name -cne $trunk) { Get-RemoteDefaultBranch } else { "" }
+      if ($name -cne $defaultBranch) {
+        throw "git-safe merge does not take a protected branch. Use git-safe sync for origin/$trunk."
+      }
+    }
+    if ($name -ceq $branch) {
+      throw "'$name' is the current branch. Use git-safe pull to take in its commits from origin."
+    }
+    if ($fromOrigin) {
+      if (-not (Test-RemoteBranch -Name $name)) {
+        throw "origin has no branch '$name'. Nothing was changed."
+      }
+      $ref = "refs/remotes/origin/$name"
+      Invoke-Git -GitArgs @("-C", $repoRoot, "fetch", "--no-tags", "--no-recurse-submodules", "origin", "+refs/heads/${name}:$ref")
+    } else {
+      $ref = "refs/heads/$name"
+      & git -C $repoRoot show-ref --verify --quiet $ref
+      if ($LASTEXITCODE -ne 0) {
+        throw "There is no local branch '$name'. For a branch on origin, name it origin/$name. Nothing was changed."
+      }
+    }
+    & git -C $repoRoot merge-base --is-ancestor $ref HEAD
+    if ($LASTEXITCODE -eq 0) {
+      Write-Output "merge=up-to-date"
+      exit 0
+    }
+    Complete-GuardedMerge -Ref $ref -Label $source -Verb "merge"
   }
   "abort-sync" {
     $trunk = Get-IntegrationBranch
     $trunkRef = "refs/remotes/origin/$trunk"
-    # Abandon a merge that sync left unconcluded (#719); raw `git merge --abort` stays forbidden. Only a merge of trunk
-    # commits is abandoned, so this never discards some other operation.
+    # Abandon a merge that sync, pull or merge left unconcluded (#719, #783); raw `git merge --abort` stays forbidden.
+    # Only a merge this script recorded when it started it is abandoned, so this never discards some other operation.
     if (($Arguments -and $Arguments.Count -gt 0) -or -not [string]::IsNullOrEmpty($Message)) {
-      throw "git-safe abort-sync takes no arguments: it abandons the merge that git-safe sync started."
+      throw "git-safe abort-sync takes no arguments: it abandons the merge that git-safe sync, pull or merge started."
     }
     Invoke-Guard -GuardAction "pre-stage"
     if (-not (Test-GitPath -Name "MERGE_HEAD")) {
       throw "No merge is in progress; there is nothing for git-safe abort-sync to abandon."
     }
-    $mergeHeadPath = Invoke-Utf8Native "git" @("-C", $repoRoot, "rev-parse", "--git-path", "MERGE_HEAD")
-    if (-not [System.IO.Path]::IsPathRooted($mergeHeadPath)) {
-      $mergeHeadPath = Join-Path $repoRoot $mergeHeadPath
-    }
-    $mergeHeads = @(Get-Content -LiteralPath $mergeHeadPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    $fromTrunk = $false
+    $mergeHeads = @(Get-MergeHeads)
+    $ours = $false
     if ($mergeHeads.Count -eq 1) {
-      & git -C $repoRoot merge-base --is-ancestor $mergeHeads[0].Trim() $trunkRef
-      $fromTrunk = ($LASTEXITCODE -eq 0)
+      $recordPath = Get-GitPath -Name $mergeRecordName
+      if (Test-Path -LiteralPath $recordPath) {
+        $ours = ((Get-Content -LiteralPath $recordPath -Raw).Trim() -eq $mergeHeads[0])
+      }
+      if (-not $ours) {
+        # A sync started by a release that kept no record: a merge of trunk commits.
+        & git -C $repoRoot merge-base --is-ancestor $mergeHeads[0] $trunkRef
+        $ours = ($LASTEXITCODE -eq 0)
+      }
     }
-    if (-not $fromTrunk) {
-      throw "The merge in progress is not a git-safe sync of origin/$trunk; abandon it by hand or ask the user."
+    if (-not $ours) {
+      throw "The merge in progress was not started by git-safe sync, pull or merge; abandon it by hand or ask the user."
     }
     Invoke-Git -GitArgs @("-C", $repoRoot, "merge", "--abort")
+    Remove-Item -LiteralPath (Get-GitPath -Name $mergeRecordName) -ErrorAction SilentlyContinue
     Write-Output "sync=aborted"
     Write-Output "head=$((git -C $repoRoot rev-parse HEAD).Trim())"
     exit 0
@@ -429,7 +900,7 @@ switch ($Action) {
   "fast-forward" {
     $trunk = Get-IntegrationBranch
     $trunkRef = "refs/remotes/origin/$trunk"
-    # Bring the main checkout, the human reference that agents never work in, up to origin/<integration branch> (#741).
+    # Bring the main checkout, the human reference where agents make no task changes, up to origin/<integration branch> (#741).
     # Only a fast-forward: no merge commit, no local commit dropped, no local change overwritten. It runs no guard
     # because the main checkout sits on the protected trunk by design; it refuses on any other branch, so a task
     # worktree is never touched.
@@ -460,7 +931,7 @@ switch ($Action) {
       throw "$trunk has commits that origin/$trunk lacks; a fast-forward is impossible. HEAD was not moved (origin/$trunk was refreshed)."
     }
     # --no-autostash: with merge.autoStash set, Git would stash local changes, move HEAD and possibly leave them stashed.
-    & git -C $repoRoot merge --ff-only --no-autostash --quiet $trunkRef
+    & git -C $repoRoot merge --ff-only --no-autostash --no-overwrite-ignore --quiet $trunkRef
     if ($LASTEXITCODE -ne 0 -or (git -C $repoRoot rev-parse HEAD).Trim() -ne $target) {
       throw "The fast-forward was refused, usually because it would overwrite local changes. HEAD was not moved; check git status."
     }

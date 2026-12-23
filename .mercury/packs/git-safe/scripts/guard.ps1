@@ -62,17 +62,23 @@ $repoRoot = (Resolve-Path -LiteralPath ("$repoRoot".Trim())).Path
 
 function Get-IntegrationBranch {
   # The project's trunk: params.integration_branch in .mercury/config.json, else master (Mercury's single trunk).
-  $configPath = Join-Path $repoRoot ".mercury\\config.json"
+  $configPath = Join-Path $repoRoot ".mercury\config.json"
   $branch = "master"
   if (Test-Path -LiteralPath $configPath) {
     try {
-      $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+      $raw = Get-Content -LiteralPath $configPath -Raw
+      $config = $raw | ConvertFrom-Json
     } catch {
       throw "Unable to read .mercury/config.json."
     }
-    if ($config.PSObject.Properties.Name -contains "params" -and $null -ne $config.params -and
-        $config.params.PSObject.Properties.Name -contains "integration_branch") {
-      $branch = [string]$config.params.integration_branch
+    # pwsh 7 unwraps a one-element top-level list, so the text itself must open an object.
+    if ("$raw".TrimStart().StartsWith('{') -eq $false -or $config -isnot [System.Management.Automation.PSCustomObject]) {
+      throw "Unable to read .mercury/config.json: its top level is not a JSON object."
+    }
+    $paramsProperty = $config.PSObject.Properties["params"]
+    if ($null -ne $paramsProperty -and $paramsProperty.Value -is [pscustomobject]) {
+      $branchProperty = $paramsProperty.Value.PSObject.Properties["integration_branch"]
+      if ($null -ne $branchProperty) { $branch = [string]$branchProperty.Value }
     }
   }
   if ($branch -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $branch -match '\.\.' -or $branch.EndsWith('/')) {
@@ -80,7 +86,6 @@ function Get-IntegrationBranch {
   }
   return $branch
 }
-
 function Test-PackSelected {
   # True when .mercury/config.json selects the pack (its "packs" list), as tools/mercury.py installs it.
   param([string]$Pack)
@@ -93,6 +98,91 @@ function Test-PackSelected {
   }
   if ($null -eq $config -or $config -is [array]) { return $false }
   return ($config.PSObject.Properties.Name -contains "packs") -and (@($config.packs) -contains $Pack)
+}
+
+function Get-ReviewExemptPaths {
+  # params.review_exempt_paths in .mercury/config.json (Mercury #833): directory prefixes, each ending in "/", whose
+  # files may change after the independent review without a new one. Absent or empty means none: a receipt must then
+  # name the current HEAD, as before. A malformed value stops the check (tools/mercury.py refuses it as well).
+  # The list is read from the reviewed commit, not the work tree, so an uncommitted edit cannot widen it; a commit
+  # that changes the list changes .mercury/, which can never be exempt.
+  param([string]$Commit)
+
+  if ($Commit -cnotmatch '^([0-9a-f]{40}|[0-9a-f]{64})$') { return ,@() }
+  $text = @(Invoke-Utf8Native "git" @("-C", $repoRoot, "show", "${Commit}:.mercury/config.json"))
+  if ($LASTEXITCODE -ne 0) { return ,@() }  # no such commit, or no configuration in it
+  try {
+    $config = ($text -join "`n") | ConvertFrom-Json
+  } catch {
+    throw "Unable to read .mercury/config.json of the reviewed head $Commit."
+  }
+  if ($null -eq $config -or $config -is [array] -or $null -eq $config.PSObject.Properties["params"] -or
+      $config.params -isnot [pscustomobject] -or $null -eq $config.params.PSObject.Properties["review_exempt_paths"]) {
+    return ,@()
+  }
+  $value = $config.params.review_exempt_paths
+  if ($null -eq $value -or $value -isnot [array] -or $value.Count -gt 20) {
+    throw "params.review_exempt_paths in .mercury/config.json must be a list of at most 20 directory prefixes."
+  }
+  $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($prefix in $value) {
+    # Plain segments that do not start with a dot (so no ".", ".." or hidden directory), joined by "/", ending in "/";
+    # distinct (case-sensitive), as tools/mercury.py requires.
+    if ($prefix -isnot [string] -or $prefix -cnotmatch '^([A-Za-z0-9_][A-Za-z0-9._-]*/)+\z' -or -not $seen.Add($prefix)) {
+      throw "params.review_exempt_paths in .mercury/config.json: '$prefix' is not a distinct directory prefix such as 'tests/'."
+    }
+  }
+  return ,@($value)
+}
+
+function Assert-ReviewExemptChanges {
+  # The receipt names an earlier commit. Accept it only when that commit is an ancestor of HEAD and every file changed
+  # since then lies under params.review_exempt_paths; otherwise the current HEAD needs its own review.
+  param([string]$ReviewedHead, [string]$Head)
+
+  $stale = "Native review receipt head does not match the current HEAD."
+  $exempt = Get-ReviewExemptPaths -Commit $ReviewedHead
+  if ($exempt.Count -eq 0) { throw $stale }
+  $null = Invoke-Utf8Native "git" @("-C", $repoRoot, "merge-base", "--is-ancestor", $ReviewedHead, $Head)
+  if ($LASTEXITCODE -ne 0) {
+    throw "$stale The reviewed head $ReviewedHead is not an ancestor of it (a rewritten branch?); review the current HEAD."
+  }
+  # A merge (a sync with the integration branch) can bring in or drop the integration branch's changes without them
+  # showing in the diff of the two commits, for example a conflict resolved by keeping the reviewed version (Argus on
+  # #839). Any merge commit since the reviewed head therefore needs a review of the current HEAD.
+  $merges = @(Invoke-Utf8Native "git" @("-C", $repoRoot, "rev-list", "--merges", "${ReviewedHead}..${Head}") |
+    Where-Object { "$_" -ne "" })
+  if ($LASTEXITCODE -ne 0) {
+    throw "Unable to list the merge commits since the reviewed head $ReviewedHead."
+  }
+  if ($merges.Count -gt 0) {
+    throw "$stale A merge commit came in since the reviewed head $ReviewedHead ($($merges[0])), so the current HEAD needs its own review."
+  }
+  # NUL-separated names, taken as they are; both sides of a rename; submodule pointers even where .gitmodules says
+  # ignore = all (Argus on #839).
+  $names = @(Invoke-Utf8Native "git" @("-C", $repoRoot, "diff", "--no-renames", "--ignore-submodules=none",
+    "--no-ext-diff", "--name-only", "-z", $ReviewedHead, $Head))
+  if ($LASTEXITCODE -ne 0) {
+    throw "Unable to list the files changed since the reviewed head $ReviewedHead."
+  }
+  $files = @((($names -join "`n") -split "`0") | Where-Object { $_ -ne "" })
+  # Conservative review policy: these instruction-name suffixes and any path with a segment that starts with a dot
+  # are not exempt, even under a listed prefix (Argus on #839). This list is not a guarantee that every host loads
+  # each filename at every path.
+  $instructionFiles = @("AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md")
+  $outside = @($files | Where-Object {
+    $file = $_
+    $segments = @($file -split "/")
+    $underPrefix = @($exempt | Where-Object { $file.StartsWith($_, [StringComparison]::Ordinal) }).Count -gt 0
+    $ruleText = ($instructionFiles -contains $segments[-1]) -or
+      (@($segments | Where-Object { $_.StartsWith(".") }).Count -gt 0)
+    -not $underPrefix -or $ruleText
+  })
+  if ($outside.Count -gt 0) {
+    throw "$stale Files changed since the reviewed head $ReviewedHead lie outside params.review_exempt_paths ($($exempt -join ', ')), so the current HEAD needs its own review: $($outside -join ', ')"
+  }
+  Write-Output "native_review_receipt=accepted_by_review_exempt_paths (reviewed head $ReviewedHead is an ancestor of HEAD; every file changed since then lies under $($exempt -join ', '))"
+  foreach ($file in $files) { Write-Output "review_exempt_file=$file" }
 }
 
 function Assert-KbPullRequestBody {
@@ -108,6 +198,44 @@ function Assert-KbPullRequestBody {
   }
 }
 
+function Assert-OpenPullRequestBody {
+  # Every project with git-safe needs a machine-readable scope statement; this does not depend on the kb pack.
+  param([int]$Number, [AllowNull()][string]$Body)
+  $text = if ($null -eq $Body) { "" } else { $Body -replace '(?s)<!--.*?-->', '' }
+  $lines = @($text -split "\r?\n")
+  $headers = @($lines | Where-Object { $_ -cmatch '^Open:' })
+  if ($headers.Count -eq 0) {
+    throw "PR #$Number has no 'Open:' line. Write 'Open: none' or list only genuinely out-of-scope items with an Issue reference and reason."
+  }
+  if ($headers.Count -ne 1) {
+    throw "PR #$Number must have exactly one 'Open:' entry."
+  }
+  $index = [Array]::IndexOf($lines, $headers[0])
+  if ($headers[0] -cmatch '^Open:[ \t]*none[ \t]*$') { return }
+  if ($headers[0] -cnotmatch '^Open:[ \t]*$') {
+    throw "PR #$Number must use exactly 'Open: none' or put 'Open:' on its own line before the listed items."
+  }
+  $items = @()
+  for ($i = $index + 1; $i -lt $lines.Count; $i++) {
+    if ($lines[$i] -match '^[ \t]*$') {
+      continue
+    }
+    if ($lines[$i] -notmatch '^-[ \t]+\S') { break }
+    $items += $lines[$i]
+  }
+  if ($items.Count -eq 0) {
+    throw "PR #$Number has an empty 'Open:' list. Use 'Open: none' or add one or more '- <item> - <Issue reference>; out of scope because <reason>.' lines."
+  }
+  foreach ($item in $items) {
+    if ($item -notmatch '(?i)(?:https?://github\.com/[^\s/]+/[^\s/]+/issues/\d+|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+|(?<![\w/])#\d+)') {
+      throw "PR #$Number lists an 'Open:' item without an Issue reference: $item"
+    }
+    if ($item -notmatch '(?i)\bout of scope because\s+\S') {
+      throw "PR #$Number lists an 'Open:' item without a reason it is out of scope: $item"
+    }
+  }
+}
+
 # The review mark lives in the Git directory of this work tree (Issue #723): it is never committed, needs no ignore
 # rule in downstream projects, and each worktree keeps its own. Earlier versions wrote .mercury/state/review-passed.
 $reviewFlag = Invoke-Utf8Native "git" @("-C", $repoRoot, "rev-parse", "--git-path", "mercury-review-passed")
@@ -120,17 +248,25 @@ if (-not [System.IO.Path]::IsPathRooted($reviewFlag)) {
 }
 # The project's integration branch is protected too, whatever its name (#723).
 $protectedBranches = @(@("develop", "main", "master") + @(Get-IntegrationBranch) | Select-Object -Unique)
-# Accept purpose-named task branches: <type>/<purpose>[-<lane>]-<agent> (Issue #703).
-# The purpose comes first so people can read what the branch is for; the lane and the
-# agent are suffixes only. Prefixes such as codex/, claude/ and lane/ are rejected, and
-# mercury/ stays reserved for the update bot. The purpose has no length limit.
-#   - feature/TASK-703-claude
-#   - fix/guard-premerge-guard-codex      (lane "guard")
+# So is the remote's default branch, when the clone records one: a default branch such as build/release would
+# otherwise pass as a task branch now that the agent suffix is optional (#832). Keep --quiet: without it a clone
+# that records no origin/HEAD writes to stderr, which stops the script under $ErrorActionPreference = Stop.
+$remoteHead = Invoke-Utf8Native "git" @("-C", $repoRoot, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+if ($LASTEXITCODE -eq 0 -and "$remoteHead".Trim() -match '^origin/(.+)$') {
+  $protectedBranches = @($protectedBranches + $Matches[1] | Select-Object -Unique)
+}
+# Accept purpose-named task branches: <type>/<purpose> (Issue #703; agent suffix optional since #832).
+# The purpose comes first so people can read what the branch is for; a team or an agent may be named at the end of
+# the purpose but is not required. Prefixes such
+# as codex/, claude/ and lane/ are rejected, and mercury/ stays reserved for the update bot. The purpose has no
+# length limit and holds no further slash.
+#   - feature/TASK-703
+#   - fix/guard-premerge-guard-codex      (team "guard", agent "codex": still valid)
 $branchTypes = "feature|feat|fix|hotfix|docs|chore|refactor|test|perf|ci|build"
-$featureTaskPattern = "^($branchTypes)/[A-Za-z0-9][A-Za-z0-9._-]*-(claude|codex)$"
+$featureTaskPattern = "^($branchTypes)/[A-Za-z0-9][A-Za-z0-9._-]*$"
 # Branches created before #703 keep their names and can still be committed to; do not create new ones.
 $legacyBranchPattern = "^(feature/TASK-[A-Za-z0-9._-]+|lane/[A-Za-z0-9._-]+/(init|[0-9]+(-[A-Za-z0-9._-]+)?))$"
-$branchFormHelp = "<type>/<purpose>[-<lane>]-<agent> with type in $($branchTypes.Replace('|', ', ')) and agent claude or codex, e.g. feature/TASK-703-claude"
+$branchFormHelp = "<type>/<purpose> with type in $($branchTypes.Replace('|', ', ')), e.g. feature/TASK-703 or fix/guard-premerge"
 
 function Get-CurrentBranch {
   $branchOutput = git -C $repoRoot rev-parse --abbrev-ref HEAD
@@ -196,7 +332,7 @@ function Clear-ReviewFlag {
 
 function Assert-ReviewFlag {
   if (-not (Test-Path -LiteralPath $reviewFlag)) {
-    throw "Missing review flag. Complete a code review, then run 'powershell -ExecutionPolicy Bypass -File $PSCommandPath mark-review'."
+    throw "Missing review flag. Inspect the staged diff and run the required checks, then run 'powershell -ExecutionPolicy Bypass -File $PSCommandPath mark-review'."
   }
 
   try {
@@ -212,7 +348,7 @@ function Assert-ReviewFlag {
 
   $currentTree = Get-StagedTreeHash
   if ($snapshot.stagedTree -ne $currentTree) {
-    throw "Staged content changed after review. Re-run mark-review before committing."
+    throw "Staged content changed after mark-review. Re-run mark-review before committing."
   }
 }
 
@@ -408,6 +544,32 @@ function Get-RepositoryCoordinate {
   }
 }
 
+function Get-DefaultBranch {
+  # The repository's default branch as GitHub reports it (#793). A project may integrate on one branch and keep another
+  # as its default (GitHub reads workflow schedules only from the default one), so a pull request into the default
+  # branch is a supported target too. Asked only when a pull request targets something else than the integration branch.
+  param([string]$Repository)
+
+  $repoJson = Invoke-Utf8Native "gh" @("repo", "view", $Repository, "--json", "defaultBranchRef")
+  if ($LASTEXITCODE -ne 0 -or -not $repoJson) {
+    throw "Unable to determine the default branch of $Repository via 'gh repo view --json defaultBranchRef'."
+  }
+  try {
+    $repo = ($repoJson -join "`n") | ConvertFrom-Json -ErrorAction Stop
+  } catch {
+    throw "GitHub CLI returned invalid default-branch metadata."
+  }
+  if ($null -eq $repo -or
+      -not (Test-JsonProperty -InputObject $repo -Name "defaultBranchRef") -or
+      $null -eq $repo.defaultBranchRef -or
+      -not (Test-JsonProperty -InputObject $repo.defaultBranchRef -Name "name") -or
+      $repo.defaultBranchRef.name -isnot [string] -or
+      [string]::IsNullOrWhiteSpace($repo.defaultBranchRef.name)) {
+    throw "GitHub CLI returned incomplete default-branch metadata."
+  }
+  return $repo.defaultBranchRef.name
+}
+
 function Get-CheckLabel {
   param([object]$Check)
 
@@ -494,15 +656,18 @@ function Assert-NativeReviewReceipt {
   if ([long]$receipt.pull_request -ne $PullRequest) {
     throw "Native review receipt pull_request does not match the requested PR."
   }
-  if ($receipt.head -isnot [string] -or $receipt.head -cne $Head) {
+  # Without review-exempt paths an earlier head is refused here, in the same place and with the same message as before.
+  if ($receipt.head -isnot [string] -or ($receipt.head -cne $Head -and (Get-ReviewExemptPaths -Commit $receipt.head).Count -eq 0)) {
     throw "Native review receipt head does not match the current HEAD."
   }
   if ($receipt.verdict -isnot [string] -or $receipt.verdict -cne "pass") {
     throw "Native review receipt verdict must be 'pass'."
   }
-  if ($receipt.reviewer -isnot [string] -or $receipt.reviewer -cne "native-subagent") {
-    throw "Native review receipt reviewer must be 'native-subagent'."
+  if ($receipt.reviewer -isnot [string] -or ($receipt.reviewer -cne "native-subagent" -and $receipt.reviewer -cne "paseo-agent")) {
+    throw "Native review receipt reviewer must be 'native-subagent' or 'paseo-agent'."
   }
+  # A paseo-agent receipt records a reviewer created in Paseo with the dispatch rules' read-only template. The guard
+  # checks the record only; creating the reviewer that way is the integrating agent's duty.
   if ($receipt.agent_id -isnot [string] -or [string]::IsNullOrWhiteSpace($receipt.agent_id)) {
     throw "Native review receipt agent_id must be non-empty."
   }
@@ -514,6 +679,10 @@ function Assert-NativeReviewReceipt {
   }
   if ($receipt.findings -isnot [array] -or $receipt.findings.Count -ne 0) {
     throw "Native review receipt findings must be empty."
+  }
+  # Last, once the receipt is otherwise valid: an earlier reviewed head is accepted only under the exempt paths.
+  if ($receipt.head -cne $Head) {
+    Assert-ReviewExemptChanges -ReviewedHead $receipt.head -Head $Head
   }
 }
 
@@ -790,7 +959,12 @@ function Assert-PreMergeReady {
   }
   $trunk = Get-IntegrationBranch
   if ($UseNativeReceipt -and $pr.baseRefName -cne $trunk) {
-    throw "PR #$Number targets '$($pr.baseRefName)'; pre-merge checks require the integration branch '$trunk' (params.integration_branch)."
+    # The only other supported target is the repository's default branch (#793), for a project that integrates on one
+    # branch and releases to another. Every check below applies to such a pull request unchanged.
+    $defaultBranch = Get-DefaultBranch -Repository $repoName
+    if ($pr.baseRefName -cne $defaultBranch) {
+      throw "PR #$Number targets '$($pr.baseRefName)'; pre-merge checks accept the integration branch '$trunk' (params.integration_branch) or the repository's default branch '$defaultBranch'."
+    }
   }
 
   if ($pr.state -cne "OPEN") {
@@ -802,8 +976,9 @@ function Assert-PreMergeReady {
   if ($pr.mergeable -cne "MERGEABLE") {
     throw "PR #$Number is not confirmed mergeable."
   }
+  $body = if (Test-JsonProperty -InputObject $pr -Name "body") { [string]$pr.body } else { "" }
+  Assert-OpenPullRequestBody -Number $Number -Body $body
   if (Test-PackSelected -Pack "kb") {
-    $body = if (Test-JsonProperty -InputObject $pr -Name "body") { [string]$pr.body } else { "" }
     Assert-KbPullRequestBody -Number $Number -Body $body
   }
 
@@ -893,8 +1068,8 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
     }
   } while ($cursor)
 
-  # Resolved threads do not block, with or without a native receipt: an advisory reviewer such as Argus resolves the
-  # threads it accepts, and agents do not resolve them (PR procedure, #773).
+  # The gate trusts GitHub's isResolved field; the PR procedure limits when agents may resolve a thread and requires
+  # evidence or user authorization for its exceptions (#773).
   if ($unresolvedCount -gt 0) {
     throw "PR #$Number still has $unresolvedCount unresolved review thread(s)."
   }
