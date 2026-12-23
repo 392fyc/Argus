@@ -5,6 +5,7 @@
 # so `python tools/mercury.py check` sees them in sync (Argus #53).
 /.mercury/** text eol=lf
 /.claude/agents/mercury-*.md text eol=lf
+/.claude/rules/mercury-*.md text eol=lf
 /.claude/skills/mercury-*/** text eol=lf
 /.agents/skills/mercury-*/** text eol=lf
 /.codex/** text eol=lf

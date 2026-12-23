@@ -1,7 +1,7 @@
 ---
 name: dual-verify
 description: |
-  Run parallel Claude Code deep-review and Codex code-audit, then consolidate findings before marking PR ready. Use instead of /code-review or auto-verify when doing pre-merge review. Trigger on: "dual verify", "dual-verify", "parallel review", "run dual verify", "双路验证", "双向验证", "并行review", "双路review".
+  Run parallel Claude Code deep-review and Codex code-audit, then consolidate findings before a commit. Use instead of /code-review for the pre-commit review. Trigger on: "dual verify", "dual-verify", "parallel review", "run dual verify", "双路验证", "双向验证", "并行review", "双路review".
 user-invocable: true
 allowed-tools: Bash, Read, Grep, Glob, Agent
 ---
@@ -12,7 +12,7 @@ Run Claude Code deep review and Codex code audit in parallel, then consolidate f
 
 ## When
 
-- Before marking any PR as ready for merge.
+- Before committing: stage the change first. Both reviewers read the same staged snapshot.
 - As a replacement for single-agent /code-review.
 - Whenever CLAUDE.md requires code review before commit.
 
@@ -27,17 +27,18 @@ Run Claude Code deep review and Codex code audit in parallel, then consolidate f
 | Memory leak (Map cleanup on all terminal paths) | Codex rescue subagent |
 | Windows/PowerShell compat | Codex rescue subagent |
 
-Codex is invoked via `Agent` tool (rescue subagent) — no manual terminal step required.
+Codex is invoked via the `Agent` tool (rescue subagent). A read-only review by an independent Codex session counts as the Codex side when it reads the same staged snapshot and returns a verdict in the format of Step 2.
 
 ## Step 1 — Launch parallel reviewers
 
 **Claude Code deep review** (this session):
 
 ```bash
-# Compare against the default branch (master); the dormant develop branch is never a base.
-BASE=$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name' 2>/dev/null || echo "master")
-git diff "origin/${BASE}...HEAD" --stat
-git diff "origin/${BASE}...HEAD"
+# Give both reviewers this HEAD and index tree. A changed tree needs a new review.
+git rev-parse HEAD
+git write-tree
+git diff --cached --stat
+git diff --cached
 ```
 
 Check: language-appropriate correctness gates (e.g. `tsc --noEmit` for TypeScript, `pnpm lint`, `pytest --collect-only` for Python), logic correctness, integration points, schema compliance, missing branches in switch/if chains, resource leaks.
@@ -75,7 +76,7 @@ Final Verdict: PASS | NEEDS-CHANGES
 ## Step 4 — Fix, verify, mark complete
 
 1. Fix all Critical + High issues.
-2. Run `auto-verify` (tsc --noEmit, scope, lint).
+2. Run the tests related to the change.
 3. Set the review-passed flag:
 
 ```bash
@@ -84,7 +85,7 @@ mkdir -p .claude/state && touch .claude/state/review-passed
 
 > Note: this repo uses `.claude/state/` (repo-scoped) instead of `.mercury/state/`. The original path works only inside the Mercury repo; `.claude/state/` is a convention-neutral location that any repo using these skills can adopt.
 
-4. Commit and push.
+4. Report the verdict. The PR integrator commits through git-safe. Before push, an independent review must cover the full `base..head`. This check does not replace it.
 
 ## Evidence
 
@@ -94,8 +95,8 @@ dual-verify: PASS (Claude: PASS, Codex: PASS, N issues fixed)
 
 ## Rules
 
-- Both reviewers must return PASS before proceeding to merge.
-- Fix before merge — do not proceed on a split verdict.
+- Both reviewers must return PASS before the commit.
+- Fix before the commit — do not proceed on a split verdict.
 - Codex surfaces Windows-specific and platform concerns that may not be visible in Claude's review.
 
 ## Fallback

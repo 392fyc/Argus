@@ -4,11 +4,11 @@ Installed by Mercury (pack `core`) at `.mercury/packs/core/docs/mercury-task-con
 The managed section of AGENTS.md points here.
 
 This contract supports bounded delegation and independent review when needed.
-The project chooses its execution and publication policy. A single
-executor may handle routine work; this contract does not require a pipeline or
-two separate model reviews for every task. Invoke a complex workflow or
-multi-stage pipeline only when the user explicitly calls for it or an established
-task plan requires it.
+The project chooses its execution and publication policy. The starting prompt names each agent's roles.
+The integration role includes Git writes. Integration is per pull request: an agent with the role integrates the
+pull requests it opened or was handed; any other pull request is integrated by the user-facing session that owns it.
+A single executor may handle routine work. Follow `.mercury/packs/superpowers/docs/workflow.md`.
+Within an authorized assignment, skills may load by description. Project and host limits still apply.
 
 ## Task input
 
@@ -19,18 +19,44 @@ paths, protected state, and dependencies when relevant. Use a task identifier
 when the project or coordinating agent requires one.
 
 When the project keeps a knowledge base (KB), name the KB documents that govern
-the task (current rules, decisions, progress) and read them before editing.
-When the change alters a rule, a decision or progress, update the current
-document and delete what it makes outdated or wrong, with the links to it, in
-the same change; otherwise state that it
-has no KB impact and why. The `kb` pack's conventions and checks apply where the
-project selects it.
+the task and read them before editing. Update affected rules, guides, decisions
+and evidence in the same change. Delete outdated content and its links or explain
+why there is no KB impact. Where the project selects `kb`, follow its conventions:
+keep the purpose, outcome, conditions, plan and key evidence in the Issue, using
+comments for longer plans and decisions. Keep the short plan there and link any detailed
+spec and plan in `docs/superpowers/`. Record work, deviations and verification
+per criterion in the PR or closing comment. Automatic Mercury updates follow the
+deploy workflow.
 
 Resolve routine details from repository context. Report an ambiguity or changed
 branch, HEAD, or governing contract when it can materially change the result;
 pause dependent writes while the mismatch is resolved. Preserve concurrent work.
 Commit and publication actions require explicit inclusion in the assignment and
-completion of the repository's review and guarded Git requirements.
+completion of the review and guarded Git requirements that apply to each of
+them (see "Review and completion" for when the review is due); a passed
+review is not permission to publish.
+
+**Questions to the user.** Before putting a question or a decision to the user, look for the answer where
+the project keeps it: the rules, the decision record, the KB page for the
+subject, the brief. Then:
+
+- an answer that exists is applied, not asked again;
+- something the user said to do later stays deferred, with the user's words and
+  the condition for taking it up, and is not raised before that condition holds;
+- a matter the rules leave to the agent is decided by the agent and labeled as
+  its inference.
+
+A question that remains names the work it blocks and the places searched. The
+same holds when notes are rewritten or handed over: an old open item is checked
+against the record first and is not turned into a new question for the user.
+Another agent's statement that no decision exists is a claim to check, not a
+finding. Keep each genuine choice in the task record with its owner and affected work. The agent speaking to
+the user presents the current behavior, why the choice matters now, the options and consequences, its
+recommendation, which step waits, and which work can proceed while waiting. For example: “The export currently omits drafts. Including them would
+expose unfinished entries to readers. I recommend keeping them private. The publication step waits for your
+choice; validation can continue.” A later reminder or handoff carries that context and any changed facts.
+Peer updates do not require repeating the question. Apply the user's answer once, record it against the
+choice and remove the item from pending questions.
 
 ## Explanation and reasoning
 
@@ -66,6 +92,9 @@ These rules apply to the main agent and every subagent, in Codex and Claude Code
   failure reachable through the changed behavior. For reversible, low-impact
   edits, avoid tests that merely mirror the implementation. Existing required
   checks and relevant security or data-integrity tests remain mandatory.
+- Locally, run the quick checks and the tests related to the change. Where the
+  project has CI, the full suites run there and must pass in full; run a full
+  suite locally only for what CI does not cover.
 - Once required checks pass, repeat or broaden verification only for changed
   inputs, failures, or an unresolved concern supported by evidence. Reuse an
   observed result only while its code, inputs, and relevant environment remain
@@ -197,6 +226,8 @@ independent review, or a task that explicitly requests structured exchange:
 
 ## Review and completion
 
+Known in-scope issues and in-scope review findings are finished in the same PR. A concrete problem with the same root cause joins the existing PR; “no scope widening” does not mean deferring it. If an in-scope item needs a user decision, stop before merge and ask; once decided, finish it in the same PR.
+
 Choose review depth from the task's risk and repository policy. Substantial
 behavior changes, cross-repository writes, security or permission changes, and
 agent instructions or rules require independent review. The task may choose
@@ -205,7 +236,11 @@ A workflow explicitly invoked by the user or required by an established task
 plan may specify additional reviewers.
 
 Independent reviewers inspect the exact candidate and gather fresh evidence;
-the implementer's self-assessment cannot substitute for their evaluation. Blind
+the implementer's self-assessment cannot substitute for their evaluation. A
+candidate may be committed locally before its review, but the review that
+precedes publication covers the complete base..head being published; content
+changed after it needs renewed review, except files under the review-exempt
+paths that the git-safe pack's PR procedure allows. Blind
 acceptance receives the objective, criteria, candidate, changed files, and
 verification evidence without implementation reasoning.
 

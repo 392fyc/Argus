@@ -1,15 +1,4 @@
-<!-- MERCURY:BEGIN managed by tools/mercury.py from the packs in .mercury/config.json; edits here stop the installer, change the pack and run apply -->
 @AGENTS.md
-
-## Claude Code with Mercury
-
-The AGENTS.md above holds the shared project rules, including the Mercury-managed section. Its assignments of the Codex host, Codex tools and Codex models apply to Codex only; do not infer Claude Code tool, permission or model capabilities from them.
-
-- Mercury installs the roles `mercury-dev` and `mercury-research` on Sonnet (alias `sonnet`), and `mercury-reviewer`, `mercury-acceptance` and `mercury-design` on Opus (alias `opus`), in `.claude/agents/`. They set no `effort`; the default applies.
-- Read-only roles disable Edit, Write and NotebookEdit through the native `disallowedTools` and run the write guard described in AGENTS.md. Neither is operating-system isolation; Bash remains subject to the current host permissions. Role descriptions are behavioral guidance and grant no extra permissions.
-- Without workspace trust, project agent frontmatter hooks do not run, so the guard is inactive; sessions started with `-p` are never trusted. Accept the trust dialog for the folder before relying on the guard.
-- When the parent session runs in bypassPermissions, acceptEdits or auto mode, a subagent's `permissionMode` is ignored, so `disallowedTools` plus the guard are what enforce read-only. A user-level `PreToolUse` hook that keys on the agent type in the hook payload can back the guard up where project hooks do not run.
-<!-- MERCURY:END -->
 
 # Argus — Claude Code
 
@@ -18,7 +7,7 @@ The AGENTS.md above holds the shared project rules, including the Mercury-manage
 Argus is Mercury's self-hosted PR review bot. This CLAUDE.md governs Claude Code sessions operating on **this repo** (the Argus codebase), not Mercury itself.
 
 Agent: Claude Code
-Role definitions: `.claude/agents/*.md` — Argus's own `dev` and `acceptance`, plus the `mercury-*` roles Mercury installs (see `.mercury/packs/core/docs/mercury-harness-ownership.md`)
+Role definitions: `.claude/agents/*.md` — the `mercury-*` roles Mercury installs (see `.mercury/packs/core/docs/mercury-harness-ownership.md`)
 
 ## Role positioning
 
@@ -43,12 +32,12 @@ Argus reviews pull requests for Mercury and other 392fyc repos using PR-Agent (0
 
 ## MUST
 
-- **Deploy safety**: any change that could affect container behavior (Dockerfile, docker-compose*.yml, entrypoint-guard.py, configuration.toml, .github/workflows/deploy.yml) requires explicit authorization in the TaskBundle's `allowedWriteScope`.
+- **Deploy safety**: any change that could affect container behavior requires explicit authorization in the Issue. This always includes every file `.github/workflows/deploy.yml` copies to the NAS, `setup.sh` and everything under `.github/workflows/`. Change `configuration.toml` only when the Issue body names the configuration change as a goal.
 - **PR to master**: every change merges via PR; direct push to `master` (bypassing PR) is forbidden.
 - **dual-verify before commit**: every milestone must pass `/dual-verify` before committing.
 - **Web search before SDK/API code**: before referencing any PR-Agent / OpenAI / GitHub API behavior, verify against official docs. PR-Agent's API changes between minor versions — do not trust training data.
 - **Self-review awareness**: when this repo opens a PR, Argus-review (this same bot) will review its own code. Be prepared for reply-aware classification of your disagreements — see Mercury PR #186 for a prior example.
-- **Chinese for milestones**: milestone completion messages in Chinese.
+- **Language**: milestone completion messages in Chinese; code comments and commits in English.
 
 ## DO NOT
 
@@ -60,11 +49,11 @@ Argus reviews pull requests for Mercury and other 392fyc repos using PR-Agent (0
 
 ## Mercury integration
 
-This repo hosts the **Mercury validation roadmap** (a GitHub Project in this repo) tracking milestones M1/M2/M3 that Mercury uses to validate its Phase 1 dev-pipeline on a real external project. The first PR in this roadmap (`feat/phase0-claude-infra`) bootstraps the `.claude/` directory itself.
+This repo hosts the **Mercury validation roadmap** (a GitHub Project in this repo) tracking milestones M1/M2/M3 that Mercury used to validate its first development workflow on a real external project. That workflow's skills are retired.
 
 When a Mercury-driven session works on an Argus Issue, it uses:
-- `/dev-pipeline` — Main → Dev → Acceptance chain (`.claude/skills/dev-pipeline/SKILL.md`)
-- `/pr-flow` — PR lifecycle with Argus fix-detection resolve (`.claude/skills/pr-flow/SKILL.md`)
+- Superpowers — the development workflow, from design to verified implementation (`.mercury/packs/superpowers/docs/workflow.md`). Specs, plans and their status stay in the Issue. The gates below still apply.
+- The PR procedure — review, CI, Argus, merge and cleanup (`.mercury/packs/git-safe/docs/pr-procedure.md`)
 - `/dual-verify` — pre-commit gate (`.claude/skills/dual-verify/SKILL.md`)
 
 Mercury installs its shared `mercury-*` skills here (`.claude/skills/mercury-*`, `.agents/skills/mercury-*`); Mercury's self-development skills (like `gh-project-flow`) do not live in this repo.
