@@ -77,13 +77,13 @@ Final Verdict: PASS | NEEDS-CHANGES
 
 1. Fix all Critical + High issues.
 2. Run the tests related to the change.
-3. Set the review-passed flag:
+3. Record the reviewed snapshot for the commit guard, from the root of the task worktree:
 
 ```bash
-mkdir -p .claude/state && touch .claude/state/review-passed
+powershell -ExecutionPolicy Bypass -File .mercury/packs/git-safe/scripts/guard.ps1 mark-review
 ```
 
-> Note: this repo uses `.claude/state/` (repo-scoped) instead of `.mercury/state/`. The original path works only inside the Mercury repo; `.claude/state/` is a convention-neutral location that any repo using these skills can adopt.
+The record covers exactly what is staged. If the staged content changes later, review it again and run the command again.
 
 4. Report the verdict. The PR integrator commits through git-safe. Before push, an independent review must cover the full `base..head`. This check does not replace it.
 
