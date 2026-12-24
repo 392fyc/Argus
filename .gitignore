@@ -12,9 +12,12 @@ docker-compose.override.yml
 # Argus event log (bind-mounted from Docker container, not for VCS)
 logs/
 
-# Superpowers work records and the Pi package checkout
-/.superpowers/
-/.pi/git/
-
 # Task worktrees
 .worktrees/
+# MERCURY:BEGIN (managed by Mercury, do not edit)
+/.superpowers/
+/.pi/git/
+!/.claude/settings.json
+!/.codex/config.toml
+!/.pi/settings.json
+# MERCURY:END
