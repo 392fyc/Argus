@@ -76,8 +76,8 @@ Final Verdict: PASS | NEEDS-CHANGES
 ## Step 4 — Fix, verify, mark complete
 
 1. Fix all Critical + High issues, and run the tests related to the change until they pass.
-2. Stage every fix. If the staged tree changed, have the new snapshot reviewed again.
-3. Record the reviewed snapshot for the commit guard. Do this when `git diff` is empty and `git write-tree` prints the tree that passed the review. Run it from the root of the task worktree:
+2. Stage every fix, new files included. If the staged tree changed, have the new snapshot reviewed again.
+3. Record the reviewed snapshot for the commit guard. Do this when `git status --short` lists no unstaged change or untracked file that belongs to this work, and `git write-tree` prints the tree that passed the review. Run it from the root of the task worktree:
 
 ```bash
 powershell -ExecutionPolicy Bypass -File .mercury/packs/git-safe/scripts/guard.ps1 mark-review
