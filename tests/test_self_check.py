@@ -329,6 +329,20 @@ def test_event_samples_go_to_the_log_and_not_to_the_public_report(tmp_path, monk
         assert "LOCAL_ONLY_SAMPLE" in capsys.readouterr().out
 
 
+def test_the_log_keeps_the_thread_ids_and_one_line_per_problem(tmp_path, monkeypatch, capsys):
+    import argus_self_check as sc
+    sink = str(tmp_path / "events.jsonl")
+    _write_events(sink, [_make_event(EventType.REPLY_CLASSIFIED, verdict="ACCEPT", thread_id=f"PRRT_{i}",
+                                     thread_path="a\nb" + "x" * 3000) for i in range(3)])
+    clusters = analyze(sink_path=sink)
+    monkeypatch.setattr(sc, "analyze", lambda **_: clusters)
+    monkeypatch.setattr("sys.argv", ["self-check", "--dry-run"])
+    with pytest.raises(SystemExit):
+        sc.main()
+    out = capsys.readouterr().out
+    assert all(f"PRRT_{i}" in out for i in range(3)) and "a\nb" not in out
+
+
 def test_public_data_gap_omits_the_event_path(tmp_path):
     sink = tmp_path / "LOCAL_ONLY_SAMPLE"
     sink.touch()

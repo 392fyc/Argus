@@ -10,6 +10,7 @@ Reference: CodeRabbit PR review format (2026)
 """
 
 import re
+from functools import partial
 
 from argus_context import path_matches_skip
 from argus_events import emitter, EventType
@@ -343,9 +344,10 @@ def _runtime_engine_info():
     return engine_version, model_name
 
 
-# Per list of paths: GitHub refuses a body of more than 65,536 characters.
-MAX_LISTED_PATHS = 100
-MAX_LISTED_CHARS = 10_000
+# GitHub refuses a body of more than 65,536 characters, and PR-Agent cuts a comment at 65,000.
+MAX_BODY_CHARS = 64_000
+MAX_LISTED_PATHS = 100      # per list
+MAX_LISTED_CHARS = 10_000   # per list
 
 
 def _path_items(paths, limit=MAX_LISTED_PATHS) -> list:
@@ -353,7 +355,7 @@ def _path_items(paths, limit=MAX_LISTED_PATHS) -> list:
     items, chars = [], 0
     for path in paths[:limit]:
         items.append("* `" + re.sub(r"[`\x00-\x1f\x7f-\x9f\u2028\u2029]", "?", path) + "`")
-        chars += len(items[-1])
+        chars += len(items[-1]) + 1
         if chars > MAX_LISTED_CHARS:
             return items[:-1]
     return items
@@ -362,13 +364,14 @@ def _path_items(paths, limit=MAX_LISTED_PATHS) -> list:
 def build_review_body_additions(findings: list, inline_count: int,
                                 diff_files=None, extra_filenames=None,
                                 dual_section=None, second_model=None, show_models=True,
-                                prompt_diff=None) -> str:
+                                prompt_diff=None, list_paths=True) -> str:
     """Build CodeRabbit-style additions to prepend/append to review body.
 
     Adds: actionable comments count, aggregated AI prompt, review info.
 
     extra_filenames: provider paths, including files excluded before review.
     prompt_diff: PR-Agent's numbered diff for the final prediction.
+    list_paths: False gives the numbers of paths without their names.
 
     dual_section / second_model: the dual-review comparison block and the
     Claude model (argus_dual.py); None leaves the body as before.
@@ -424,7 +427,8 @@ def build_review_body_additions(findings: list, inline_count: int,
         parts.append("GitHub full path list unavailable. Only known diff paths are counted.")
         parts.append("")
     if file_list:
-        items = _path_items(file_list, 30)
+        limit = MAX_LISTED_PATHS if list_paths else 0
+        items = _path_items(file_list, min(limit, 30))
         parts.append("<details>")
         parts.append(f"<summary>📒 Changed paths (showing {len(items)} of {len(file_list)} known)</summary>")
         parts.append("")
@@ -445,14 +449,14 @@ def build_review_body_additions(findings: list, inline_count: int,
             counts = Counter(n.strip() for n in file_list)
             ambiguous = [n for n in file_list if counts[n.strip()] > 1 or len(n.splitlines()) != 1]
             if ambiguous:
-                items = _path_items(ambiguous)
+                items = _path_items(ambiguous, limit)
                 parts.append(f"Ambiguous patch names, coverage unknown (showing {len(items)} of {len(ambiguous)}):")
                 parts.extend(items)
             unknown = set(ambiguous)
             missing = [n for n in file_list if n not in unknown and f"## File: '{n.strip()}'" not in lines]
             if missing:
                 parts.append("")
-                items = _path_items(missing)
+                items = _path_items(missing, limit)
                 parts.append(f"{len(missing)} known paths without patch content in the model input "
                              f"(showing {len(items)} of {len(missing)}):")
                 parts.append("")
@@ -2353,11 +2357,17 @@ def apply_patch():
                             second_model = dual.get("claude_model")
                 except Exception as e:
                     print(f"[Argus Dual] comparison section not built: {e}")
-            body_additions = build_review_body_additions(
-                findings, len(inline_comments), diff_files,
+            additions = partial(
+                build_review_body_additions, findings, len(inline_comments), diff_files,
                 extra_filenames=footer_extra,
                 dual_section=dual_section, second_model=second_model, show_models=not cross,
                 prompt_diff=getattr(self, "patches_diff", None))
+            body_additions = additions()
+
+            def fit(body):
+                """Leave out the names of the paths when the body is too long."""
+                return body if len(body) <= MAX_BODY_CHARS else body.replace(
+                    body_additions, additions(list_paths=False), 1)
 
             # Strip PR Reviewer Guide from repeat reviews (iteration >= 2: Argus has
             # already posted a review on this PR). This is about not repeating the
@@ -2387,7 +2397,7 @@ def apply_patch():
                 review_body += f" | {len(escalated_threads)} escalated"
             if is_doc:
                 review_body += " | doc PR"
-            review_body += "*"
+            review_body = fit(review_body + "*")
 
             # Post unified review
             if cross:
@@ -2428,7 +2438,7 @@ def apply_patch():
                         try:
                             original_publish_comment(
                                 self.git_provider,
-                                review_body + ("\n\n" + note + "\n\n" + listed if listed else ""))
+                                fit(review_body + ("\n\n" + note + "\n\n" + listed if listed else "")))
                         except Exception as fallback_error:
                             print(f"[Argus Cross] Fallback comment failed: {type(fallback_error).__name__}")
                         return result

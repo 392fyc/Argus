@@ -254,7 +254,7 @@ def analyze(
                 "than their last THREAD_RESOLVED (or were never resolved).",
             ],
             local_samples=["Sample threads: " + ", ".join(sorted(
-                f"{repo}#{pr} {thread_paths[repo, pr, thread]} ({thread})"
+                f"{repo}#{pr} {thread!r} {thread_paths[repo, pr, thread]!r}"[:150]
                 for repo, pr, thread in unresolved_accepts)[:3])],
             hypothesis=(
                 "UNVERIFIED: _resolve_thread() may have failed silently after "

@@ -292,7 +292,7 @@ def publish(monkeypatch):
     pytest.importorskip("pr_agent")
     from pr_agent.tools.pr_reviewer import PRReviewer
 
-    def run(issues=(), guide="", incomplete=False, upstream=lambda: None, scan=lambda: 0, failures=()):
+    def run(issues=(), guide="", incomplete=False, upstream=lambda: None, scan=lambda: 0, failures=(), unread=()):
         async def upstream_run(self):
             upstream()
             self.git_provider._argus_review_body = "PR Reviewer Guide\n\n" + guide
@@ -307,13 +307,15 @@ def publish(monkeypatch):
 
         provider = SimpleNamespace(
             last_commit_id=SimpleNamespace(sha=HEAD), pr_num=1, repo="example/repo",
-            diff_files=[SimpleNamespace(filename=FILE, patch=PATCH)],
+            diff_files=[SimpleNamespace(filename=FILE, patch=PATCH),
+                        *(SimpleNamespace(filename=name, patch="") for name in unread)],
             # The "Preparing review..." comment that PR-Agent could not delete.
             pr=SimpleNamespace(create_review=create_review,
                                comments_list=[SimpleNamespace(is_temporary=True, edit=notes.append)]))
         prediction = {"review": {"key_issues_to_review": list(issues), "security_concerns": "No"}}
         asyncio.run(PRReviewer.run(SimpleNamespace(
-            git_provider=provider, _argus_incomplete=incomplete, prediction=yaml.safe_dump(prediction))))
+            git_provider=provider, _argus_incomplete=incomplete, prediction=yaml.safe_dump(prediction),
+            patches_diff="" if unread else None)))
         return dict(created[0] if created else {"body": notices[-1], "comments": []}, note=notes[0])
 
     return run
@@ -352,6 +354,14 @@ def test_a_review_without_its_inline_comments_does_not_claim_them(publish, failu
     assert f"**Actionable comments posted: {inline}**" in review["body"]
     assert ("1 finding(s) not posted inline" in review["body"]) == (not inline)
     assert not any(c.isdigit() for c in review["note"])     # only the report counts
+
+
+@pytest.mark.parametrize(("size", "listed"), [(1000, 4), (50_000, 0)])
+def test_path_names_give_way_to_a_long_report(publish, size, listed):
+    body = publish([PLACED], guide="g" * size, unread=[f"{i}/" + "x" * 3000 for i in range(9)])["body"]
+    # GitHub refuses 65,536 characters, and PR-Agent cuts a comment at 65,000.
+    assert len(body) < 65_000 and "g" * size in body and "**Review Decision**" in body
+    assert body.count(f"(showing {listed} of 10") == 2 and ("xxx`" in body) == bool(listed)
 
 
 def test_a_reply_judged_before_the_review_does_not_count_for_it(publish):
@@ -411,6 +421,31 @@ def test_publication_uses_one_source_free_review_and_rechecks_head(replay, monke
         assert "会发布的已核验意见" in public["comments"][0]["body"]
         assert "交叉复核完成" in public["body"]
         assert "**Model**" not in public["body"] and "来源" not in public["comments"][0]["body"]
+
+
+def test_path_names_give_way_to_the_findings_in_a_comment(replay, monkeypatch):
+    from pr_agent.tools.pr_reviewer import PRReviewer
+
+    result, _, _ = replay(draft("会发布的已核验意见" + "y" * 16_000), draft())
+    provider = result.git_provider
+    provider.diff_files += [SimpleNamespace(filename=f"{i}/" + "x" * 3000, patch="") for i in range(9)]
+    result.patches_diff = ""
+    sizes = []
+
+    def create_review(**kw):
+        sizes.append(len(kw["body"]))
+        raise type("Refused", (Exception,), {"status": 422})()
+
+    provider.pr = SimpleNamespace(create_review=create_review)
+
+    async def upstream_run(self):
+        self.git_provider._argus_review_body = "PR Reviewer Guide"
+
+    _, notices = install_patches(monkeypatch, upstream_run)
+    asyncio.run(PRReviewer.run(result))
+    # The review had room for the names. The comment also lists the findings.
+    assert sizes[0] < 64_000 and "xxx`" not in notices[0]
+    assert len(notices[0]) < 65_000 and notices[0].count("y" * 16_000) == 3
 
 
 def test_check_prompt_carries_diff_without_the_yaml_review_instruction():
