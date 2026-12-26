@@ -1187,6 +1187,28 @@ def test_an_old_amount_stays_out_of_the_period_another_process_began(ledger, clo
     assert not other.is_exhausted()
 
 
+def test_an_error_while_closing_the_lock_file_charges_once(ledger, monkeypatch):
+    class LockFile:
+        def __init__(self, file):
+            self._file = file
+
+        def __getattr__(self, name):
+            return getattr(self._file, name)
+
+        def close(self):
+            self._file.close()
+            raise OSError("close")
+
+    def open_file(path, *args, **kwargs):
+        file = open(path, *args, **kwargs)
+        return LockFile(file) if str(path).endswith(".lock") else file
+
+    monkeypatch.setattr(ab, "open", open_file, raising=False)
+    assert ledger.record_cost(3) == 3
+    assert ledger.snapshot()[0] == 3
+    assert not ledger.is_exhausted()
+
+
 def test_charge_after_clock_step_back(ledger, clock):
     ledger.record_cost(9)
     clock.now = at(2026, 11, 1)

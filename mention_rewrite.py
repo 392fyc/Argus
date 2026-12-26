@@ -14,6 +14,7 @@ fired and the PR stalled in a nit-loop (Argus #23 / Mercury PR #253).
 """
 
 import re
+from itertools import takewhile
 
 from argus_runtime import request_args
 
@@ -43,6 +44,10 @@ _SLASH_COMMANDS = {
 # Those that take free text: all text after them belongs to the command.
 _TEXT_COMMANDS = {"answer", "ask", "ask_line", "ask_question", "help"}
 
+# A line as PR-Agent splits a request: an open double quote or a backslash takes in the next one,
+# and nothing counts after a word that starts with "#".
+_LINE_RE = re.compile(r'(?:(?<!\S)#[^\n]*|[^"\\\n]|\\.|"(?:[^"\\]|\\.)*"|["\\])+', re.DOTALL)
+
 
 def should_rewrite_mention(body: str) -> bool:
     """True if body contains a direct (non-quoted) @argus-review mention.
@@ -70,7 +75,7 @@ def slash_command(body) -> str:
 def _only_options(line: str) -> bool:
     """True for a blank line and one that holds only options such as --config.ai_timeout=600."""
     args = request_args("/ " + line)  # none for a text PR-Agent cannot split
-    return all(re.match(r"--?\w", arg) for arg in args) if args else not line.strip()
+    return all(re.match(r"--?[A-Za-z]|$", arg.strip()) for arg in args) if args else not line.strip()
 
 
 def split_answer(text: str):
@@ -78,17 +83,13 @@ def split_answer(text: str):
 
     Lines of options below the command belong to it. Quotes are no answer.
     """
-    if slash_command(text) in _TEXT_COMMANDS:
+    name = slash_command(text)
+    if not name or name in _TEXT_COMMANDS:
         return text, False
-    first, *below = text.strip().split("\n")
-    command, answered = [first], False
-    for line in below:
-        if not QUOTE_PREFIX_RE.match(line):
-            answered = not _only_options(line)
-            if answered:
-                break
-            command.append(line)
-    return "\n".join(command).strip(), answered
+    unquoted = "\n".join(line for line in text.strip().split("\n") if not QUOTE_PREFIX_RE.match(line))
+    first, *below = _LINE_RE.findall(unquoted)
+    options = list(takewhile(_only_options, below))
+    return "\n".join([first, *options]).strip(), len(options) < len(below)
 
 
 def _only_quotes(text: str) -> bool:

@@ -404,7 +404,8 @@ def _file_lock(lock_path, timeout=10.0):
                     import fcntl
                     fcntl.flock(handle, fcntl.LOCK_UN)
     finally:
-        handle.close()
+        with contextlib.suppress(OSError):  # the work under the lock is done
+            handle.close()
 
 
 class _LedgerCorrupt(Exception):

@@ -202,6 +202,14 @@ def test_other_handles_and_email_addresses_are_not_triggers():
     ("/review\n- Fixed in abc1234.", False),   # a list item is no option
     ("/review\n# Fixed", False),               # nor is a heading, which PR-Agent skips
     ("/review\nThe 5\" case is checked.", False),
+    ("/review\n-已修复，见abc1234", False),    # a list item without spaces
+    ("/review\n\u3000--config.ai_timeout=600\n\u3000\n\u00a0-i", True),   # PR-Agent strips each option
+    ("/review\n\" --config.ai_timeout=600\"", True),
+    ("/review\n-i \\\r\n--config.ai_timeout=600 \\\n--config.reasoning_effort=low", True),   # a backslash takes in the next line
+    ("/review --config.model=\"a\nb\"\n-i", True),    # and so does an open quote
+    ("/review\n--config.model=\"a\nb\"\nFixed in abc1234.", False),
+    ("/review\n> says \"the caller\nIt says \"the guard\" now.", False),   # but not one in a quoted line
+    ("/review\n# The 5\" case\n--config.reasoning_effort=\"low\"", False),   # or in a heading
     ("/ask why is this unsafe?\nThe caller checks it.", True),   # all of it is the question
     ("@argus-review review\nFixed in abc1234.", False),
     ("This case is handled in the caller.", False),
