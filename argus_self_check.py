@@ -141,7 +141,9 @@ def run(
         title, body, labels = format_issue(cluster, since_iso, until_iso)
         print(f"\n[self-check] Cluster: {cluster.type} | {cluster.severity}")
         print(f"  Title: {title[:80]}")
-        print(f"  Evidence: {'; '.join((cluster.evidence + cluster.local_samples)[:2])[:120]}")
+        print(f"  Evidence: {'; '.join(cluster.evidence)[:200]}")
+        if cluster.local_samples:
+            print(f"  Samples (log only): {'; '.join(cluster.local_samples)[:500]}")
 
         if dry_run:
             print("  [dry-run] Would file issue — skipping")

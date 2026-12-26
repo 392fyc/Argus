@@ -8,6 +8,7 @@ attach to the real class attributes and behave as intended.
 """
 
 import pathlib
+import re
 import sys
 from types import SimpleNamespace
 
@@ -204,7 +205,23 @@ def test_the_report_names_every_ambiguous_path():
     names = [n for i in range(4) for n in (f"p{i}.py", f" p{i}.py")]
     body = psf.build_review_body_additions([], 0, names, prompt_diff="")
     ambiguous = body.split("Ambiguous patch names")[-1]
-    assert "(8," in ambiguous and all(f"* `{n}`" in ambiguous for n in names)
+    assert "showing 8 of 8" in ambiguous and all(f"* `{n}`" in ambiguous for n in names)
+
+
+def test_a_listed_path_stays_text():
+    paths = [f"a` @someone\n# {i}.py" for i in range(2)] + [f"b` @someone {i}.py" for i in range(2)]
+    body = psf.build_review_body_additions([], 0, paths, prompt_diff="")
+    listed = [line for line in body.splitlines() if "someone" in line or line.startswith("# ")]
+    assert len(listed) == 8   # every path is in two lists
+    assert all(line.startswith("* `") and line.endswith("`") and line.count("`") == 2 for line in listed)
+
+
+def test_long_paths_leave_room_for_the_report():
+    long = [f"{i}/" + "x" * 3000 for i in range(150)]
+    body = psf.build_review_body_additions([], 0, long + [f" {n}" for n in long[:50]], prompt_diff="")
+    assert len(body) < 40_000   # GitHub refuses more than 65,536 characters
+    assert "of 200 known)" in body and "of 100)" in body and "100 known paths without patch content" in body
+    assert body.count("xxx`") == sum(int(n) for n in re.findall(r"showing (\d+) of", body)) > 0
 
 
 def test_header_only_and_deletion_have_no_patch_content():

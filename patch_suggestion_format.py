@@ -343,7 +343,20 @@ def _runtime_engine_info():
     return engine_version, model_name
 
 
-MAX_LISTED_PATHS = 100  # per list: GitHub refuses a body of more than 65,536 characters
+# Per list of paths: GitHub refuses a body of more than 65,536 characters.
+MAX_LISTED_PATHS = 100
+MAX_LISTED_CHARS = 10_000
+
+
+def _path_items(paths, limit=MAX_LISTED_PATHS) -> list:
+    """The first paths as list items. Their authors choose the names, so each stays inside its code span."""
+    items, chars = [], 0
+    for path in paths[:limit]:
+        items.append("* `" + re.sub(r"[`\x00-\x1f\x7f-\x9f\u2028\u2029]", "?", path) + "`")
+        chars += len(items[-1])
+        if chars > MAX_LISTED_CHARS:
+            return items[:-1]
+    return items
 
 
 def build_review_body_additions(findings: list, inline_count: int,
@@ -411,13 +424,13 @@ def build_review_body_additions(findings: list, inline_count: int,
         parts.append("GitHub full path list unavailable. Only known diff paths are counted.")
         parts.append("")
     if file_list:
+        items = _path_items(file_list, 30)
         parts.append("<details>")
-        parts.append(f"<summary>📒 Changed paths (showing {min(30, len(file_list))} of {len(file_list)} known)</summary>")
+        parts.append(f"<summary>📒 Changed paths (showing {len(items)} of {len(file_list)} known)</summary>")
         parts.append("")
         parts.append("This list does not establish model coverage. Patches may be shortened or omitted.")
         parts.append("")
-        for f in file_list[:30]:
-            parts.append(f"* `{f}`")
+        parts.extend(items)
         if isinstance(prompt_diff, str):
             # PR-Agent may emit a filename alone, with no hunk/no code.
             lines = set()
@@ -432,17 +445,18 @@ def build_review_body_additions(findings: list, inline_count: int,
             counts = Counter(n.strip() for n in file_list)
             ambiguous = [n for n in file_list if counts[n.strip()] > 1 or len(n.splitlines()) != 1]
             if ambiguous:
-                parts.append(f"Ambiguous patch names, coverage unknown ({len(ambiguous)}, "
-                             f"up to {MAX_LISTED_PATHS} shown):")
-                parts.extend(f"* `{n}`" for n in ambiguous[:MAX_LISTED_PATHS])
+                items = _path_items(ambiguous)
+                parts.append(f"Ambiguous patch names, coverage unknown (showing {len(items)} of {len(ambiguous)}):")
+                parts.extend(items)
             unknown = set(ambiguous)
             missing = [n for n in file_list if n not in unknown and f"## File: '{n.strip()}'" not in lines]
             if missing:
                 parts.append("")
+                items = _path_items(missing)
                 parts.append(f"{len(missing)} known paths without patch content in the model input "
-                             f"(up to {MAX_LISTED_PATHS} shown):")
+                             f"(showing {len(items)} of {len(missing)}):")
                 parts.append("")
-                parts.extend(f"* `{f}`" for f in missing[:MAX_LISTED_PATHS])
+                parts.extend(items)
         parts.append("")
         parts.append("</details>")
         parts.append("")

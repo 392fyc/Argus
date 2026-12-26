@@ -307,7 +307,8 @@ class TestStableSignatures:
         assert c1 and c2 and c1[0].signature == c2[0].signature
 
 
-def test_public_report_excludes_event_samples(tmp_path, monkeypatch):
+def test_event_samples_go_to_the_log_and_not_to_the_public_report(tmp_path, monkeypatch, capsys):
+    import argus_self_check as sc
     monkeypatch.delenv("ARGUS_SELF_CHECK_EXPECTED_ACTORS", raising=False)
     sink = str(tmp_path / "events.jsonl")
     events = [_make_event(EventType.ERROR, message="LOCAL_ONLY_SAMPLE") for _ in range(3)]
@@ -321,6 +322,11 @@ def test_public_report_excludes_event_samples(tmp_path, monkeypatch):
         title, body, _ = format_issue(cluster, "start", "end")
         assert "LOCAL_ONLY_SAMPLE" not in title + body
         assert cluster.evidence[0] in body
+        monkeypatch.setattr(sc, "analyze", lambda **_: [cluster])
+        monkeypatch.setattr("sys.argv", ["self-check", "--dry-run"])
+        with pytest.raises(SystemExit):
+            sc.main()
+        assert "LOCAL_ONLY_SAMPLE" in capsys.readouterr().out
 
 
 def test_public_data_gap_omits_the_event_path(tmp_path):

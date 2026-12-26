@@ -206,6 +206,7 @@ def analyze(
         return (e.repo, e.pr_number, identity) if identity else None
 
     last_accept: dict = {}
+    thread_paths: dict = {}
     for e in reply_events:
         if e.payload.get("verdict") == "ACCEPT":
             path = thread_key(e)
@@ -218,6 +219,7 @@ def analyze(
                     ts = _min_dt
                 if path not in last_accept or ts > last_accept[path]:
                     last_accept[path] = ts
+                    thread_paths[path] = e.payload.get("thread_path")
 
     last_resolved: dict = {}
     for e in events:
@@ -251,6 +253,9 @@ def analyze(
                 f"{len(unresolved_accepts)} threads have ACCEPT more recent "
                 "than their last THREAD_RESOLVED (or were never resolved).",
             ],
+            local_samples=["Sample threads: " + ", ".join(sorted(
+                f"{repo}#{pr} {thread_paths[repo, pr, thread]} ({thread})"
+                for repo, pr, thread in unresolved_accepts)[:3])],
             hypothesis=(
                 "UNVERIFIED: _resolve_thread() may have failed silently after "
                 "posting the Acknowledged reply, or the GraphQL mutation response "
