@@ -110,7 +110,7 @@ def run(
     dry_run: bool = False,
     sink_path: str | None = None,
 ) -> int:
-    """Run the self-check and return the number of Issues filed (0 in dry-run).
+    """Run the self-check and return the number of Issues filed (0 in dry-run, -1 if any filing failed).
 
     Safeguards enforced here (in addition to issue.md safeguards):
     - Only targets _REPO (392fyc/Argus) — hardcoded, not configurable
@@ -132,6 +132,7 @@ def run(
         return 0
 
     filed = 0
+    failed = False
     for cluster in clusters:
         if filed >= max_issues:
             print(f"[self-check] Reached max_issues cap ({max_issues}); stopping.")
@@ -140,7 +141,9 @@ def run(
         title, body, labels = format_issue(cluster, since_iso, until_iso)
         print(f"\n[self-check] Cluster: {cluster.type} | {cluster.severity}")
         print(f"  Title: {title[:80]}")
-        print(f"  Evidence: {'; '.join(cluster.evidence[:2])[:120]}")
+        print(f"  Evidence: {'; '.join(cluster.evidence)[:200]}")
+        if cluster.local_samples:
+            print(f"  Samples (log only): {'; '.join(cluster.local_samples)[:500]}")
 
         if dry_run:
             print("  [dry-run] Would file issue — skipping")
@@ -158,10 +161,11 @@ def run(
             print(f"  Filed: {_REPO} (issue number unknown — check repo)")
             filed += 1
         else:
+            failed = True
             print(f"  ERROR: failed to file issue for cluster {cluster.type}")
 
     print(f"\n[self-check] Done. {filed} issue(s) filed.")
-    return filed
+    return -1 if failed else filed
 
 
 def main() -> None:
@@ -194,7 +198,7 @@ def main() -> None:
     )
     # Exit 2 when issues were filed (signals "findings detected" to adaptive scheduler).
     # Exit 0 when quiet (no issues). Unhandled exceptions propagate as exit 1.
-    sys.exit(2 if filed > 0 else 0)
+    sys.exit(1 if filed < 0 else 2 if filed else 0)
 
 
 if __name__ == "__main__":

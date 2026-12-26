@@ -1,4 +1,4 @@
-"""Unit tests for the Strategy 4 top-level-comment matching helpers in
+"""Unit tests for the top-level-comment matching helpers in
 patch_suggestion_format.py (Line B / Mercury #476).
 
 These exercise the three PURE helpers that decide whether a top-level PR
@@ -13,7 +13,7 @@ imports in patch_suggestion_format are lazy/inside functions). Finding bodies
 are generated with the real format_review_finding_body() so the tests stay
 faithful to the production thread layout.
 
-The dominant risk for Strategy 4 is auto-resolving a GENUINE unaddressed
+The dominant risk is auto-resolving a GENUINE unaddressed
 blocker via a loose match, so the matcher requires BOTH an independent
 file-path signal AND a finding-header signal. The disambiguation + independence
 tests below guard exactly that.

@@ -14,17 +14,40 @@ fired and the PR stalled in a nit-loop (Argus #23 / Mercury PR #253).
 """
 
 import re
+from itertools import takewhile
+
+from argus_runtime import request_args
 
 # Matches @argus-review or @argus-review[bot], plus any trailing whitespace.
-BOT_MENTION_RE = re.compile(r'@argus-review(?:\[bot\])?\s*', re.IGNORECASE)
+BOT_MENTION_RE = re.compile(
+    r'(?<![A-Za-z0-9_.+-])@argus-review(?![A-Za-z0-9_-]|\.[A-Za-z0-9])(?:\[bot\])?\s*', re.IGNORECASE)
 
 # A line beginning with '>' is a Markdown quote — a mention there is not a trigger.
 QUOTE_PREFIX_RE = re.compile(r'^\s*>')
 
 PR_AGENT_COMMANDS = {
     "review", "describe", "improve", "ask", "help",
-    "update_changelog", "similar_issue", "add_docs", "test",
+    "update_changelog", "similar_issue", "add_docs",
 }
+
+# A mention followed by one of these verbs, up to the end of its line.
+_COMMAND_MENTION_RE = re.compile(
+    BOT_MENTION_RE.pattern + r"/*(?:" + "|".join(sorted(PR_AGENT_COMMANDS)) + r")(?!\S)[^\n]*", re.IGNORECASE)
+
+# Every command PR-Agent 0.38.0 runs from a comment (command2class in pr_agent/agent/pr_agent.py).
+_SLASH_COMMANDS = {
+    "add_docs", "answer", "ask", "ask_line", "ask_question", "auto_review", "config", "describe",
+    "describe_pr", "generate_labels", "help", "improve", "improve_code", "review", "review_pr",
+    "settings", "similar_issue", "update_changelog",
+}
+
+# Those that take free text: all text after them belongs to the command.
+_TEXT_COMMANDS = {"answer", "ask", "ask_line", "ask_question", "help"}
+
+# A quoted Markdown line, or a line as PR-Agent splits a request: an open double quote or a backslash
+# takes in the next one, and nothing counts after a "#".
+_LINE_RE = re.compile(
+    r'[^\S\n]*>[^\n]*|(?:#[^\n]*|[^"\\\n]|\\.|"(?:[^"\\]|\\.)*"|["\\])+', re.DOTALL)
 
 
 def should_rewrite_mention(body: str) -> bool:
@@ -41,6 +64,55 @@ def should_rewrite_mention(body: str) -> bool:
         if BOT_MENTION_RE.search(line) and not QUOTE_PREFIX_RE.match(line):
             return True
     return False
+
+
+def slash_command(body) -> str:
+    """The PR-Agent command a text starts with, or "" when it starts with anything else, such as a path."""
+    first = body.split(maxsplit=1)[0] if isinstance(body, str) and body.strip() else ""
+    name = first.lstrip("/").lower()
+    return name if first.startswith("/") and name in _SLASH_COMMANDS else ""
+
+
+def _only_options(line: str) -> bool:
+    """True for a blank line and one that holds only options such as --config.ai_timeout=600."""
+    args = [arg for arg in map(str.strip, request_args("/ " + line)) if arg]
+    # No arguments, but some text: a heading, or a text PR-Agent cannot split.
+    return all(re.match(r"--?[A-Za-z]", arg) for arg in args) if args else not line.strip()
+
+
+def split_answer(text: str):
+    """(the command a text starts with, whether the answer to a finding follows it).
+
+    Lines of options below the command belong to it. Quotes are no answer.
+    """
+    name = slash_command(text)
+    if not name or name in _TEXT_COMMANDS:
+        return text, False
+    first, *below = [line for line in _LINE_RE.findall(text.lstrip()) if not QUOTE_PREFIX_RE.match(line)]
+    options = list(takewhile(_only_options, below))
+    return "\n".join([first, *options]), len(options) < len(below)
+
+
+def _only_quotes(text: str) -> bool:
+    return all(not line.strip() or QUOTE_PREFIX_RE.match(line) for line in text.split("\n"))
+
+
+def only_command(body) -> bool:
+    """True if a comment gives a command and says nothing else, so it answers no finding.
+
+    A question without a verb ("@argus-review the caller checks this") and a fix
+    summary before "@argus-review review" or below "/review" also carry an answer: False.
+    """
+    if not isinstance(body, str):
+        return False
+    text = body.lstrip()
+    if should_rewrite_mention(body):
+        if rewrite_mention(body)[1] == "explicit-trailing-verb":
+            return _only_quotes(_COMMAND_MENTION_RE.sub("", body))
+        text = BOT_MENTION_RE.sub("", body).lstrip()
+    if text.startswith("> ![image]") and "/ask" in text:
+        return True  # PR-Agent's form for a question about an image
+    return slash_command(text) != "" and not split_answer(text)[1]
 
 
 def _line_containing(body: str, pos: int) -> str:

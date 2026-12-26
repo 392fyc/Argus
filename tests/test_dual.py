@@ -337,7 +337,7 @@ def test_comparison_section_states_each_line_and_lists_cut_findings():
              "both": 0, "gpt_only": 3, "claude_only": 0}
     cut = [dict(finding("a.py\n", 7, 7, content="第一行\n- 第二行"), argus_source="gpt")]
     text = ad.comparison_section(stats, "openai/responses/gpt-6.2-sol", "claude-opus-5-5", cut)
-    assert "双线对照" in text and "额度已用完或未设上限" in text and "单线" in text
+    assert "双线对照" in text and "额度已用完、未设上限或账本不可用" in text and "单线" in text
     assert "`a.py:7`" in text and "仅 GPT" in text
     assert "第一行 - 第二行" in text            # one list item, not two
     both_down = dict(stats, gpt_status="unparsed", claude_status="error")

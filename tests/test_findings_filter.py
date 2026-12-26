@@ -160,7 +160,7 @@ def test_finding_for_open_thread_is_dropped_as_open_repeat():
 
 
 def test_thread_closed_by_argus_itself_does_not_suppress_the_finding():
-    # Argus resolves threads when lines change or go outdated; that does not
+    # Argus closes the threads that GitHub marks as outdated; that does not
     # mean the problem was fixed, so the finding must be allowed through.
     original = finding()
     kept, dropped = psf.filter_findings(
@@ -253,8 +253,6 @@ def test_prediction_with_everything_dropped_reads_as_an_explicit_empty_list():
 def test_unparseable_or_oddly_shaped_prediction_is_left_alone():
     assert psf._filter_prediction("junk", lambda t, **k: None, lambda f: (f, [])) == ("junk", [])
     assert psf._filter_prediction("x", lambda t, **k: {"review": "No"}, lambda f: (f, [])) == ("x", [])
-    odd = {"review": {"key_issues_to_review": [finding(), "stray"]}}
-    assert psf._filter_prediction("x", lambda t, **k: odd, lambda f: (f, [(f[0], "r")])) == ("x", [])
 
 
 # ── reading existing threads ──────────────────────────────────────
@@ -288,6 +286,9 @@ def test_fetch_argus_threads_classifies_resolved_replied_and_judged(monkeypatch)
             {"author": bot, "body": "❓ Follow-up — please explain"}]}},
         {"isResolved": False, "path": "d.py", "comments": {"nodes": [
             {"author": human, "body": "a human-started thread"}]}},
+        {"isResolved": True, "resolvedBy": bot, "path": "g.py", "comments": {"nodes": [
+            {"author": bot, "body": "finding G"}, {"author": human, "body": "/review"},
+            {"author": human, "body": "@argus-review review"}]}},
     ]
     monkeypatch.setattr(psf, "_get_github_token", lambda provider: "t")
     monkeypatch.setattr(requests, "post", lambda *a, **k: _Resp(
@@ -299,7 +300,8 @@ def test_fetch_argus_threads_classifies_resolved_replied_and_judged(monkeypatch)
         ("e.py", True, False, False, False),   # closed by Argus itself
         ("f.py", True, False, False, False),   # resolver unknown: not treated as a person
         ("b.py", False, False, True, False),
-        ("c.py", False, False, False, True)]
+        ("c.py", False, False, False, True),
+        ("g.py", True, False, False, False)]   # commands answer nothing
 
 
 def test_fetch_argus_threads_returns_none_on_any_failure(monkeypatch):
@@ -311,3 +313,27 @@ def test_fetch_argus_threads_returns_none_on_any_failure(monkeypatch):
     assert psf._fetch_argus_threads(_Provider(), 5) is None
     monkeypatch.setattr(psf, "_get_github_token", lambda provider: None)
     assert psf._fetch_argus_threads(_Provider(), 5) is None
+
+
+@pytest.mark.parametrize("bad", ["stray", {"relevant_file": 42}, {"issue_content": ["bad"]}])
+def test_bad_entry_does_not_disable_other_filters(bad):
+    yaml = pytest.importorskip("yaml")
+    valid = finding()
+    items = [finding(path="docs/a.md"), bad, valid]
+    text = yaml.safe_dump({"review": {"key_issues_to_review": items}})
+    out, dropped = psf._filter_prediction(text, lambda s, **_: yaml.safe_load(s),
+        lambda fs: psf.filter_findings(fs, skip_patterns=("docs/**",)))
+    review = yaml.safe_load(out)["review"]
+    assert review["key_issues_to_review"] == [valid]
+    assert [reason for _, reason in dropped] == ["skip_paths"]
+    assert "_argus_incomplete" not in review
+
+
+def test_internal_error_flags_are_not_rendered():
+    from types import SimpleNamespace
+    reviewer = SimpleNamespace()
+    yaml = pytest.importorskip("yaml")
+    text = yaml.safe_dump({"review": {"key_issues_to_review": ["stray", finding()]}})
+    out, _ = psf._filter_prediction(text, lambda s, **_: yaml.safe_load(s), lambda fs: (fs, []), reviewer=reviewer)
+    assert reviewer._argus_incomplete is True
+    assert "_argus_incomplete" not in yaml.safe_load(out)["review"]

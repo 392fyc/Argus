@@ -164,3 +164,13 @@ class TestReadEvents:
         events = read_events(sink_path=tmp_sink)
         assert len(events) == 1
         assert events[0].event_type == EventType.ERROR
+
+
+def test_large_recent_window_is_not_silently_truncated(tmp_path):
+    start = datetime.now(timezone.utc)
+    event = ArgusEvent(EventType.ERROR, start.isoformat())
+    sink = tmp_path / "large.jsonl"
+    event.payload["message"] = "x" * 4096
+    sink.write_text((json.dumps(event.to_dict()) + "\n") * 1300, encoding="utf8")
+    assert sink.stat().st_size > 5 * 1024 * 1024
+    assert len(read_events(str(sink), since=start)) == 1300

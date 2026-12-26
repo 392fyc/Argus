@@ -3,16 +3,18 @@ Argus — Patches PR-Agent output to CodeRabbit-style structured format.
 
 Review body: summary + aggregated 🤖 Prompt for all comments
 Inline threads: severity badge, description, suggestion, committable, agent prompt
-Thread auto-resolve: resolve outdated threads after push
+Thread auto-resolve: before a review, close outdated threads and judge replies
 @mention support: rewrite @argus-review mentions as /ask commands
 
 Reference: CodeRabbit PR review format (2026)
 """
 
 import re
+from functools import partial
 
 from argus_context import path_matches_skip
 from argus_events import emitter, EventType
+from mention_rewrite import only_command
 
 # ── Severity mapping ──────────────────────────────────────────────
 
@@ -279,20 +281,63 @@ def build_aggregated_agent_prompt(issues: list) -> str:
     return "\n".join(lines)
 
 
-# Config dotfiles that pr-agent's is_valid_file() drops (their final
-# split('.')[-1] token is in bad_extensions.default), so they never reach
-# diff_files and are omitted from the footer. We re-include them in the
-# '📒 Files reviewed' footer for display. Since Argus #58,
-# argus_context.keep_reviewed_extensions takes 'gitignore' out of that list at
-# startup, so a .gitignore change does reach the model (and diff_files, which
-# keeps it from being listed twice); the other dotfiles here, such as
-# .gitattributes, are still filtered and only shown.
-# Verified: pr-agent v0.34 language_handler.is_valid_file returns
-# filename.split('.')[-1] not in bad_extensions; 'gitignore' is in
-# bad_extensions.default. Refs Argus #27 / Mercury #476 (Line A).
-_FOOTER_REINCLUDE_DOTFILES = frozenset({
-    ".gitignore", ".gitattributes", ".dockerignore", ".editorconfig",
-})
+def _review_paths(provider):
+    """Use GitHub's paginated list collected before PR-Agent filtered the files."""
+    try:
+        return [item.filename for item in provider.get_files()]
+    except Exception:
+        return _PATHS_UNAVAILABLE
+
+
+_PATHS_UNAVAILABLE = object()
+
+
+def _install_diff_priority():
+    """Change what PR-Agent picks when a diff is too large, and note which files reach the model."""
+    from functools import wraps
+    from pr_agent.algo import pr_processing
+    from argus_context import path_matches_skip
+
+    select, extend = pr_processing.generate_full_patch, pr_processing.pr_generate_extended_diff
+    if getattr(select, "_argus_priority", False):
+        return
+
+    def note(token_handler, names, patches):
+        # The text of the whole diff cannot tell: a name or a line of code can look like another file's patch.
+        token_handler._argus_sent = None if len(names) != len(patches) else {
+            name for name, patch in zip(names, patches)
+            if re.search(r"^__(new|old) hunk__$", patch.replace(name.strip(), "", 1), re.M)}
+
+    @wraps(extend)
+    def extended(pr_languages, token_handler, *args, **kwargs):
+        result = extend(pr_languages, token_handler, *args, **kwargs)
+        note(token_handler, [f.filename for lang in pr_languages for f in lang["files"] if f.patch], result[0])
+        return result
+
+    @wraps(select)
+    def prioritized(convert_hunks_to_line_numbers, file_dict, max_tokens_model,
+                    remaining_files_list_prev, token_handler):
+        def choose(files):
+            result = select(convert_hunks_to_line_numbers, files, max_tokens_model,
+                            remaining_files_list_prev, token_handler)
+            note(token_handler, result[3], result[1])
+            return result
+
+        original = choose(file_dict)
+        patterns = getattr(token_handler, "_argus_skip_paths", ())
+        if not patterns or len(original[3]) == len(file_dict):
+            return original
+        regular = {name: patch for name, patch in file_dict.items()
+                   if not path_matches_skip(name, patterns)}
+        if not regular or len(regular) == len(file_dict):
+            return original
+
+        # Keep PR-Agent's order inside each group. Low-priority files get what is left.
+        return choose({**regular, **file_dict})
+
+    prioritized._argus_priority = True
+    pr_processing.generate_full_patch = prioritized
+    pr_processing.pr_generate_extended_diff = extended
 
 
 def _runtime_engine_info():
@@ -314,17 +359,34 @@ def _runtime_engine_info():
     return engine_version, model_name
 
 
+# GitHub refuses a body of more than 65,536 characters, and PR-Agent cuts a comment at 65,000.
+MAX_BODY_CHARS = 64_000
+MAX_LISTED_PATHS = 100      # per list
+MAX_LISTED_CHARS = 10_000   # per list
+
+
+def _path_items(paths, limit=MAX_LISTED_PATHS) -> list:
+    """The first paths as list items. Their authors choose the names, so each stays inside its code span."""
+    items, chars = [], 0
+    for path in paths[:limit]:
+        items.append("* `" + re.sub(r"[`\x00-\x1f\x7f-\x9f\u2028\u2029]", "?", path) + "`")
+        chars += len(items[-1]) + 1
+        if chars > MAX_LISTED_CHARS:
+            return items[:-1]
+    return items
+
+
 def build_review_body_additions(findings: list, inline_count: int,
                                 diff_files=None, extra_filenames=None,
-                                dual_section=None, second_model=None, show_models=True) -> str:
+                                dual_section=None, second_model=None, show_models=True,
+                                sent=None, list_paths=True) -> str:
     """Build CodeRabbit-style additions to prepend/append to review body.
 
     Adds: actionable comments count, aggregated AI prompt, review info.
 
-    extra_filenames: optional iterable of filenames that pr-agent filtered out
-    of diff_files (e.g. .gitignore) but were genuinely changed in the PR;
-    merged into the 'Files reviewed' footer for display only. Default None
-    keeps the footer byte-for-byte identical for every existing caller.
+    extra_filenames: provider paths, including files excluded before review.
+    sent: names of the files whose patches the model received; None when unknown.
+    list_paths: False gives the numbers of paths without their names.
 
     dual_section / second_model: the dual-review comparison block and the
     Claude model (argus_dual.py); None leaves the body as before.
@@ -348,25 +410,12 @@ def build_review_body_additions(findings: list, inline_count: int,
         parts.append("</details>")
         parts.append("")
 
-    # Review info section
-    file_list = []
-    if diff_files:
-        try:
-            file_list = [getattr(f, 'filename', str(f)) for f in diff_files[:30]]
-        except Exception:
-            pass
-    # Re-include config dotfiles pr-agent's is_valid_file() dropped (footer
-    # display only — these were never sent to the model for review). Dedup +
-    # keep the same 30-file cap; appends only, never evicts a reviewed file.
-    if extra_filenames:
-        try:
-            seen = set(file_list)
-            for fn in extra_filenames:
-                if fn and fn not in seen and len(file_list) < 30:
-                    file_list.append(fn)
-                    seen.add(fn)
-        except Exception:
-            pass
+    # Count all known paths before applying the display limit.
+    names = [getattr(item, "filename", item) for item in (diff_files or ())]
+    unavailable = extra_filenames is _PATHS_UNAVAILABLE
+    if not unavailable:
+        names.extend(extra_filenames or ())
+    file_list = list(dict.fromkeys(n for n in names if isinstance(n, str) and n))
 
     if dual_section:
         parts.append(dual_section)
@@ -389,12 +438,27 @@ def build_review_body_additions(findings: list, inline_count: int,
     parts.append("")
     parts.append("</details>")
     parts.append("")
-    if file_list:
-        parts.append("<details>")
-        parts.append(f"<summary>📒 Files reviewed ({len(file_list)})</summary>")
+    if unavailable:
+        parts.append("GitHub full path list unavailable. Only known diff paths are counted.")
         parts.append("")
-        for f in file_list:
-            parts.append(f"* `{f}`")
+    if file_list:
+        limit = MAX_LISTED_PATHS if list_paths else 0
+        items = _path_items(file_list, min(limit, 30))
+        parts.append("<details>")
+        parts.append(f"<summary>📒 Changed paths (showing {len(items)} of {len(file_list)} known)</summary>")
+        parts.append("")
+        parts.append("This list does not establish model coverage. Patches may be shortened or omitted.")
+        parts.append("")
+        parts.extend(items)
+        if sent is not None:
+            missing = [n for n in file_list if n not in sent]
+            if missing:
+                parts.append("")
+                items = _path_items(missing, limit)
+                parts.append(f"{len(missing)} known paths without patch content in the model input "
+                             f"(showing {len(items)} of {len(missing)}):")
+                parts.append("")
+                parts.extend(items)
         parts.append("")
         parts.append("</details>")
         parts.append("")
@@ -404,67 +468,6 @@ def build_review_body_additions(findings: list, inline_count: int,
 
 
 # ── Thread auto-resolve ──────────────────────────────────────────
-
-def _get_changed_files_lines(auth_h, full_name, pr_number, since_sha=None):
-    """Get set of (filepath, line) tuples changed since a given commit.
-
-    If since_sha is provided, compares since_sha...HEAD (captures all fixes
-    since the last Argus review).  Otherwise falls back to comparing the last
-    two PR commits (single-commit delta).
-    Falls back to empty set on failure (disables fix-detection, keeps isOutdated path).
-
-    This only decides whether an OLD thread was addressed by a newer commit, so
-    that thread can be resolved. It has nothing to do with what a review covers:
-    every review looks at the whole PR diff (Argus #49).
-    """
-    import requests as _req
-
-    try:
-        # Get the PR commits
-        r = _req.get(f"https://api.github.com/repos/{full_name}/pulls/{pr_number}/commits",
-                     headers=auth_h, timeout=15)
-        if r.status_code != 200:
-            return set()
-        commits = r.json()
-        if len(commits) < 2:
-            return set()
-
-        head_sha = commits[-1]["sha"]
-        base_sha = since_sha or commits[-2]["sha"]
-
-        # Get diff between base and head
-        r = _req.get(f"https://api.github.com/repos/{full_name}/compare/{base_sha}...{head_sha}",
-                     headers=auth_h, timeout=15)
-        if r.status_code != 200:
-            return set()
-
-        changed = set()
-        for f in r.json().get("files", []):
-            filepath = f.get("filename", "")
-            if not filepath:
-                continue
-            # Parse patch hunks for changed line numbers
-            patch = f.get("patch", "")
-            if not patch:
-                # Whole file changed (binary or rename) — mark all lines
-                changed.add((filepath, None))
-                continue
-            for line in patch.split("\n"):
-                if line.startswith("@@"):
-                    # Parse @@ -a,b +c,d @@ format
-                    try:
-                        plus_part = line.split("+")[1].split("@@")[0].strip()
-                        start = int(plus_part.split(",")[0])
-                        count = int(plus_part.split(",")[1]) if "," in plus_part else 1
-                        for ln in range(start, start + count):
-                            changed.add((filepath, ln))
-                    except (IndexError, ValueError):
-                        pass
-        return changed
-    except Exception as e:
-        print(f"[Argus] Changed-files detection failed: {e}")
-        return set()
-
 
 def _resolve_thread(auth_h, thread_id):
     """Resolve a single review thread via GraphQL mutation."""
@@ -646,7 +649,7 @@ def _tokenize_for_match(text):
     ``writeback`` while internal-underscore identifiers (``verify_cache``) are
     preserved. Common English stopwords are dropped so two findings can't
     cross-match on filler words like "the"/"and" — the dominant false-resolve
-    risk for Strategy 4.
+    risk when a top-level comment is matched to a thread.
 
     Pure function (no I/O) so it is unit-testable without network or LLM.
     """
@@ -705,7 +708,7 @@ def _filename_mentioned(needle, haystack_lower):
     ``haystack_lower`` as a BOUNDED filename token — not as the prefix of a
     longer name.
 
-    Guards the Strategy-4 path signal against ``foo.py`` matching ``foo.py.bak``
+    Guards the path signal of a top-level comment against ``foo.py`` matching ``foo.py.bak``
     or ``myfoo.py``: the chars immediately before/after the match must NOT be
     filename-continuation chars (``[A-Za-z0-9._-]``). A path separator (``/`` or
     ``\\``) is not such a char, so ``dir/foo.py`` still matches the basename
@@ -821,15 +824,16 @@ def _dismiss_stale_change_requests(provider, pr_number, bot_login="argus-review[
 
 
 def auto_resolve_outdated_threads(provider, pr_number, bot_login="argus-review[bot]"):
-    """Resolve Argus review threads using fix-detection + reply-aware judging.
+    """Close outdated Argus review threads and have replies in the others judged.
 
-    Resolution strategies (in priority order):
-    1. Fix-detection: thread targets a file+line modified in latest commit → resolve
-    2. isOutdated fallback: GitHub marks thread as outdated → resolve
-    3. Reply-aware: thread has human reply → LLM judges ACCEPT/REJECT/ESCALATE
+    - GitHub marks the thread as outdated (the code it points at changed) → close it.
+      Nothing else counts as a fix: a change next to the line proves nothing.
+    - A person replied in the thread → the LLM judges ACCEPT/REJECT/ESCALATE.
+    - Nobody replied there, but a top-level comment matches the thread → judge that.
 
     Threads authored by non-Argus users are never touched.
     Threads with incomplete comment data are skipped for safety.
+    A comment that only gives a command, such as "/review", is not a reply.
 
     Refs:
     - https://docs.github.com/en/graphql/reference/mutations#resolvereviewthread
@@ -851,29 +855,7 @@ def auto_resolve_outdated_threads(provider, pr_number, bot_login="argus-review[b
         auth_h = {"Authorization": f"Bearer {token}",
                   "Accept": "application/vnd.github+json"}
 
-        # Find the commit SHA of the last Argus review so fix-detection covers
-        # ALL changes since that review, not just the latest single commit.
-        last_review_sha = None
-        try:
-            r = _req.get(f"https://api.github.com/repos/{full_name}/pulls/{pr_number}/reviews",
-                         headers=auth_h, timeout=15)
-            if r.status_code == 200:
-                for rv in reversed(r.json()):
-                    if _is_bot_author(rv.get("user", {}).get("login", ""), bot_login):
-                        last_review_sha = rv.get("commit_id")
-                        break
-        except Exception:
-            pass
-        if last_review_sha:
-            print(f"[Argus] Fix-detection base: last review commit {last_review_sha[:7]}")
-
-        # Build set of (file, line) changed since last review for fix-detection.
-        # since_sha is used ONLY to resolve threads whose lines were edited; the
-        # review scope is the whole PR regardless (Argus #49).
-        changed_lines = _get_changed_files_lines(auth_h, full_name, pr_number,
-                                                  since_sha=last_review_sha)
-
-        # Query threads with path, line, body for fix-detection + reply judging
+        # Query threads with path, line and comments
         query = """{
           repository(owner: "%s", name: "%s") {
             pullRequest(number: %d) {
@@ -909,8 +891,8 @@ def auto_resolve_outdated_threads(provider, pr_number, bot_login="argus-review[b
         resolved_count = 0
         reply_judged = 0
 
-        # Top-level PR (issue) comments — lazily fetched once for the Strategy 4
-        # fallback (author posted a DISAGREE rebuttal as a top-level comment, not
+        # Top-level PR (issue) comments — lazily fetched once for threads without
+        # a reply (author posted a DISAGREE rebuttal as a top-level comment, not
         # as an in-thread reply). REST: GET /repos/{owner}/{repo}/issues/{pr}/comments
         # (docs.github.com/en/rest/issues/comments). Bot-authored comments are
         # filtered out so Argus never matches its own ✅/❓/⚠️ top-level posts.
@@ -927,7 +909,8 @@ def auto_resolve_outdated_threads(provider, pr_number, bot_login="argus-review[b
                 if rc.status_code == 200:
                     _toplevel_comments_cache["items"] = [
                         c for c in rc.json()
-                        if not _is_bot_author(c.get("user", {}).get("login", ""), bot_login)]
+                        if not _is_bot_author(c.get("user", {}).get("login", ""), bot_login)
+                        and not only_command(c.get("body"))]
             except Exception as _e:
                 print(f"[Argus] Top-level comment fetch failed (non-fatal): {_e}")
             return _toplevel_comments_cache["items"]
@@ -937,33 +920,21 @@ def auto_resolve_outdated_threads(provider, pr_number, bot_login="argus-review[b
                 continue
 
             comments = t["comments"]
-            authors = [c["author"]["login"] for c in comments["nodes"] if c.get("author")]
 
             # Only touch Argus-authored threads
-            if not any(_is_bot_author(a, bot_login) for a in authors):
+            first = comments["nodes"][0] if comments["nodes"] else {}
+            if not _is_bot_author((first.get("author") or {}).get("login", ""), bot_login):
                 continue
 
             # Skip if we couldn't fetch all comments
             if comments.get("totalCount", 0) > len(comments["nodes"]):
                 continue
 
-            human_authors = [a for a in authors if not _is_bot_author(a, bot_login)]
             thread_id = t["id"]
             thread_path = t.get("path", "")
             thread_line = t.get("line")
 
-            # --- Strategy 1: Fix-detection (file+line in latest commit diff) ---
-            if not human_authors and changed_lines and thread_path:
-                # Check if the exact line was modified, or if the whole file changed
-                file_touched = (thread_path, thread_line) in changed_lines or \
-                               (thread_path, None) in changed_lines
-                if file_touched:
-                    if _resolve_thread(auth_h, thread_id):
-                        resolved_count += 1
-                        print(f"[Argus] Fix-detected: {thread_path}:{thread_line} → resolved")
-                    continue
-
-            # --- Strategy 2: isOutdated ---
+            # --- Outdated ---
             # Resolve unconditionally: if GitHub marks the code as changed,
             # the original context is moot (even if a human replied).
             if t.get("isOutdated", False):
@@ -972,11 +943,17 @@ def auto_resolve_outdated_threads(provider, pr_number, bot_login="argus-review[b
                     print(f"[Argus] Outdated: {thread_path}:{thread_line} → resolved")
                 continue
 
-            # --- Strategy 4: Top-level disagree fallback ------------------
+            # A comment that only gives a command answers nothing.
+            nodes = [c for c in comments["nodes"] if c.get("author")
+                     and (_is_bot_author(c["author"]["login"], bot_login) or not only_command(c.get("body")))]
+            human_authors = [c["author"]["login"] for c in nodes
+                             if not _is_bot_author(c["author"]["login"], bot_login)]
+
+            # --- Top-level disagree fallback ------------------------------
             # The author posted a DISAGREE/cite rebuttal as a TOP-LEVEL PR
             # comment (REST issues/{pr}/comments) rather than as an in-thread
             # reply. Such comments never appear in this thread's `comments`, so
-            # human_authors stays [] and Strategy 3 never fires, leaving the
+            # human_authors stays [] and no reply is judged, leaving the
             # thread permanently unresolved -> it stays open and is listed in the review footer.
             # GitHub semantics: replying in a thread does NOT flip isResolved —
             # only resolveReviewThread does. So we scan top-level comments,
@@ -987,16 +964,16 @@ def auto_resolve_outdated_threads(provider, pr_number, bot_login="argus-review[b
                 # first Argus comment body = the finding text (header + content)
                 first_bot_body = ""
                 first_comment_db_id = None
-                for c in comments["nodes"]:
+                for c in nodes:
                     if _is_bot_author(c.get("author", {}).get("login", ""), bot_login):
                         first_bot_body = c.get("body", "")
                         first_comment_db_id = c.get("databaseId")
                         break
 
                 # Respect MAX_REPLY_ROUNDS: count Argus judgment replies already
-                # posted in this thread by an earlier Strategy 4/3 round.
+                # posted in this thread by an earlier round.
                 argus_judgment_count = sum(
-                    1 for c in comments["nodes"]
+                    1 for c in nodes
                     if _is_bot_author(c.get("author", {}).get("login", ""), bot_login)
                     and any(tag in c.get("body", "") for tag in ("✅ Acknowledged", "❓ Follow-up", "⚠️ Escalated")))
                 if argus_judgment_count >= MAX_REPLY_ROUNDS:
@@ -1008,7 +985,7 @@ def auto_resolve_outdated_threads(provider, pr_number, bot_login="argus-review[b
                 # reply (REJECT/ESCALATE don't resolve, so human_authors stays []
                 # and this block would otherwise re-run + re-post every cycle).
                 JUDGMENT_TAGS = ("✅ Acknowledged", "❓ Follow-up", "⚠️ Escalated")
-                last_comment = comments["nodes"][-1]
+                last_comment = nodes[-1]
                 if _is_bot_author(last_comment.get("author", {}).get("login", ""), bot_login) \
                         and any(tag in last_comment.get("body", "") for tag in JUDGMENT_TAGS):
                     continue
@@ -1052,18 +1029,18 @@ def auto_resolve_outdated_threads(provider, pr_number, bot_login="argus-review[b
                             print(f"[Argus] Top-level reply escalated: {thread_path}")
                         continue
 
-            # --- Strategy 3: Reply-aware judging (thread has human replies) ---
+            # --- Reply-aware judging (thread has human replies) ---
             if human_authors:
                 # Extract first bot comment DB ID early (needed for escalation post)
                 first_comment_db_id = None
-                for c in comments["nodes"]:
+                for c in nodes:
                     if _is_bot_author(c.get("author", {}).get("login", ""), bot_login):
                         first_comment_db_id = c.get("databaseId")
                         break
 
                 # Count how many Argus judgment replies already exist
                 argus_judgment_count = sum(
-                    1 for c in comments["nodes"]
+                    1 for c in nodes
                     if _is_bot_author(c.get("author", {}).get("login", ""), bot_login)
                     and any(tag in c.get("body", "") for tag in ("✅ Acknowledged", "❓ Follow-up", "⚠️ Escalated")))
 
@@ -1071,7 +1048,7 @@ def auto_resolve_outdated_threads(provider, pr_number, bot_login="argus-review[b
                     # Post final ⚠️ Escalated if not already done, then stop judging
                     already_escalated = any(
                         "⚠️ Escalated" in c.get("body", "")
-                        for c in comments["nodes"]
+                        for c in nodes
                         if _is_bot_author(c.get("author", {}).get("login", ""), bot_login))
                     if not already_escalated and first_comment_db_id:
                         _reply_to_thread(auth_h, full_name, pr_number, first_comment_db_id,
@@ -1083,7 +1060,7 @@ def auto_resolve_outdated_threads(provider, pr_number, bot_login="argus-review[b
                 # Skip if the last comment is already a bot judgment — no new
                 # human input to judge, re-running would duplicate the reply.
                 JUDGMENT_TAGS = ("✅ Acknowledged", "❓ Follow-up", "⚠️ Escalated")
-                last_comment = comments["nodes"][-1]
+                last_comment = nodes[-1]
                 last_is_bot = _is_bot_author(
                     last_comment.get("author", {}).get("login", ""), bot_login)
                 if last_is_bot and any(tag in last_comment.get("body", "") for tag in JUDGMENT_TAGS):
@@ -1092,7 +1069,7 @@ def auto_resolve_outdated_threads(provider, pr_number, bot_login="argus-review[b
                 # Get original finding (first Argus comment) and latest human reply
                 original_finding = ""
                 latest_reply = ""
-                for c in comments["nodes"]:
+                for c in nodes:
                     if _is_bot_author(c.get("author", {}).get("login", ""), bot_login) and not original_finding:
                         original_finding = c.get("body", "")
                     if c.get("author", {}).get("login") in human_authors:
@@ -1443,7 +1420,7 @@ def filter_findings(findings, min_severity=DEFAULT_MIN_SEVERITY, skip_patterns=(
     judged (Argus posted a verdict reply in it). A finding matching one of them
     is a repeat: a thread a person resolved or answered, or that Argus judged,
     means the author already dealt with it; an open one is already on the PR.
-    A thread Argus itself closed (its fix-detection or outdated rules do that
+    A thread Argus itself closed (its outdated rule does that
     whenever lines change) says nothing about whether the problem was fixed, so
     it takes no part unless a person replied or Argus judged a reply in it.
     repeat_judged: ids of findings already judged not to repeat (dual review judges
@@ -1526,7 +1503,7 @@ def _fetch_argus_threads(provider, pr_number):
                 "resolved_by_human": bool(t.get("isResolved") and resolver
                                           and not _is_bot_author(resolver, _BOT_LOGIN)),
                 "replied": any(c.get("author") and not _is_bot_author(c["author"]["login"], _BOT_LOGIN)
-                               for c in comments),
+                               and not only_command(c.get("body")) for c in comments),
                 "judged": any(tag in b for b in bot_bodies for tag in _JUDGMENT_TAGS),
                 "first_bot_body": bot_bodies[0],
             })
@@ -1536,7 +1513,7 @@ def _fetch_argus_threads(provider, pr_number):
         return None
 
 
-def _filter_prediction(prediction, load_yaml, filter_fn):
+def _filter_prediction(prediction, load_yaml, filter_fn, reviewer=None):
     """Apply ``filter_fn`` to the key issues in PR-Agent's YAML prediction.
 
     Returns (prediction, dropped). The text is returned unchanged (byte for
@@ -1550,10 +1527,12 @@ def _filter_prediction(prediction, load_yaml, filter_fn):
     if not isinstance(review, dict):
         return prediction, []
     findings, valid = _normalize_findings(review.get("key_issues_to_review", _MISSING))
-    if not valid or not findings:
+    if not isinstance(review.get("key_issues_to_review"), list):
         return prediction, []
-    kept, dropped = filter_fn(findings)
-    if not dropped and kept == findings:
+    if reviewer is not None:
+        reviewer._argus_incomplete = not valid
+    kept, dropped = filter_fn(findings) if findings else ([], [])
+    if valid and not dropped and kept == findings:
         return prediction, []
     review["key_issues_to_review"] = kept
     import yaml
@@ -1576,7 +1555,7 @@ def _normalize_findings(raw):
     """Return (findings, valid) for PR-Agent's key_issues_to_review value.
 
     valid is True only for an explicit "no issues" value (empty list, False,
-    or a "no"/"none" string) or a list whose entries are all dicts. A missing
+    or a "no"/"none" string) or a list of findings with a file and a text. A missing
     or blank (null) key may come from truncated output and is not valid. A missing
     key or any other shape is treated as unparsed so it can never approve.
     """
@@ -1589,7 +1568,9 @@ def _normalize_findings(raw):
     if isinstance(raw, str):
         return [], raw.strip().lower() in _NO_FINDINGS_STRINGS
     if isinstance(raw, list):
-        findings = [f for f in raw if isinstance(f, dict)]
+        findings = [f for f in raw if isinstance(f, dict) and isinstance(f.get("issue_header", ""), str)
+                    and all(isinstance(f.get(key), str) and f[key].strip()
+                            for key in ("relevant_file", "issue_content"))]
         return findings, len(findings) == len(raw)
     return [], False
 
@@ -1650,6 +1631,9 @@ def _advisory_event(event=None):
     return ADVISORY_EVENT
 
 
+_INCOMPLETE = "review output was incomplete or could not be parsed, so findings may be missing."
+
+
 def _withheld_reason(thread_state_trusted, findings_valid, security_concern):
     """Name the first input that makes this review's result less complete."""
     if security_concern:
@@ -1662,13 +1646,12 @@ def _withheld_reason(thread_state_trusted, findings_valid, security_concern):
                 "(failed request, GraphQL errors or unread pages), so earlier "
                 "threads may not have been taken into account.")
     if not findings_valid:
-        return ("review output was incomplete or could not be parsed into an "
-                "explicit no-issues result.")
+        return _INCOMPLETE
     return "no further notes."
 
 
 def _decide_review_event(findings, unresolved_threads, iteration,
-                         has_inline_comments=False,
+                         inline_count=0,
                          no_new_code=False,
                          escalated_threads=None,
                          thread_state_trusted=False,
@@ -1679,7 +1662,7 @@ def _decide_review_event(findings, unresolved_threads, iteration,
     advice and never requests changes or approves (Argus #49). The reason is the
     text shown in the review footer; it says what Argus suggests and why.
 
-    has_inline_comments: True if this review will post new inline comments.
+    inline_count: how many inline comments this review will post.
     no_new_code: True if HEAD == last review commit (no new push); new findings
     are then noise and are not described as needing action.
     escalated_threads: threads that hit MAX_REPLY_ROUNDS; already flagged for
@@ -1687,8 +1670,8 @@ def _decide_review_event(findings, unresolved_threads, iteration,
     thread_state_trusted: True only if the thread/iteration read fully
     succeeded. When it is not, the reason says earlier threads may be missing.
     findings_valid: True only if the model output was parsed and its
-    key_issues_to_review had a recognized shape. An empty findings list from a
-    failed parse must not read as "no issues".
+    key_issues_to_review had a recognized shape. Every reason says when it is
+    not: an incomplete answer must not read as "no issues" or as a full list.
     security_concern: the model's security_concerns text when the security
     review is enabled and the model reported a concern; the reason quotes it.
     """
@@ -1703,10 +1686,19 @@ def _decide_review_event(findings, unresolved_threads, iteration,
     inputs_ok = thread_state_trusted and findings_valid and not security_concern
     note = _withheld_reason(thread_state_trusted, findings_valid, security_concern)
     advice = "This review is advice only (仅供参考) and does not block the merge."
+    # No usable line, a line outside the diff, or a small finding on a documentation PR.
+    unplaced = 0 if no_new_code else len(findings) - inline_count
+
+    def advise(text):
+        if unplaced > 0:
+            text += f" Also: {unplaced} finding(s) not posted inline; the prompt for AI agents lists them."
+        if not findings_valid and _INCOMPLETE not in text:
+            text += f" Also: {_INCOMPLETE}"
+        return ADVISORY_EVENT, text
 
     # Critical/Major findings on new code: suggest fixing them before merging.
     if critical_major and not no_new_code:
-        return (ADVISORY_EVENT,
+        return advise(
                 f"🔴 {len(critical_major)} critical/major issue(s) found — worth "
                 f"fixing before merging. {advice}")
 
@@ -1718,46 +1710,49 @@ def _decide_review_event(findings, unresolved_threads, iteration,
         if escalated_threads:
             parts.append(f"{len(escalated_threads)} escalated to human")
         detail = " (" + ", ".join(parts) + ")" if parts else ""
-        return (ADVISORY_EVENT,
+        return advise(
                 f"⚠️ Review iteration {iteration}/{MAX_ITERATIONS} reached{detail}. "
                 f"Whether to merge is up to the human reviewer.")
 
     # Threads from earlier reviews that are still open.
     if unresolved_threads:
-        return (ADVISORY_EVENT,
+        return advise(
                 f"💬 {len(unresolved_threads)} thread(s) from a previous review are "
                 f"still open — worth a look. {advice}")
 
     # First review.
     if iteration <= 1:
-        if not findings and not has_inline_comments:
+        if not findings and not inline_count:
             if inputs_ok:
-                return (ADVISORY_EVENT,
+                return advise(
                         f"✅ Initial review — no findings. "
                         f"Iteration {iteration}/{MAX_ITERATIONS}.")
-            return (ADVISORY_EVENT, f"Initial review — {note}")
+            return advise(f"Initial review — {note}")
         extra = f" Also: {note}" if security_concern else ""
-        return (ADVISORY_EVENT,
+        if not inline_count:
+            return advise(f"Initial review — no inline comments.{extra}")
+        return advise(
                 "Initial review — suggestions posted as inline threads; "
                 f"none is a blocker.{extra}")
 
     # Later review on the same commit with every thread resolved.
     if inputs_ok and no_new_code and not unresolved_threads:
-        return (ADVISORY_EVENT,
+        return advise(
                 f"✅ All threads resolved, no new code to review. "
                 f"Iteration {iteration}/{MAX_ITERATIONS}.")
 
     # New inline suggestions in a later review.
-    if has_inline_comments:
-        minor_count = len(findings) - len(critical_major)
-        return (ADVISORY_EVENT,
-                f"💬 {minor_count} new suggestion(s) posted. "
+    if inline_count:
+        return advise(
+                f"💬 {inline_count} new suggestion(s) posted. "
                 f"Iteration {iteration}/{MAX_ITERATIONS}."
                 + (f" Also: {note}" if security_concern else ""))
 
     if not inputs_ok:
-        return (ADVISORY_EVENT, f"{note} Iteration {iteration}/{MAX_ITERATIONS}.")
-    return (ADVISORY_EVENT,
+        return advise(f"{note} Iteration {iteration}/{MAX_ITERATIONS}.")
+    if findings:
+        return advise(f"💬 No new inline comments. Iteration {iteration}/{MAX_ITERATIONS}.")
+    return advise(
             f"✅ No issues found, all threads resolved. "
             f"Iteration {iteration}/{MAX_ITERATIONS}.")
 
@@ -1931,10 +1926,12 @@ def apply_patch():
                     self.git_provider.pr, self.vars,
                     get_settings().pr_review_prompt.system,
                     get_settings().pr_review_prompt.user)
+                self.token_handler._argus_skip_paths = ctx.config.skip_paths
             except Exception as e:
                 print(f"[Argus] Project context not applied: {e}")
 
         pr_reviewer.PRReviewer.__init__ = patched_init
+        _install_diff_priority()
 
         # (3) Filters on the parsed findings, before PR-Agent renders them.
         original_prepare = pr_reviewer.PRReviewer._prepare_pr_review
@@ -1987,7 +1984,7 @@ def apply_patch():
                     return kept, dropped
 
                 self.prediction, dropped = _filter_prediction(
-                    self.prediction, load_yaml, apply_filters)
+                    self.prediction, load_yaml, apply_filters, reviewer=self)
                 if dual is not None and dual.get("cross_state"):
                     from argus_dual import filter_cross_extras
                     dropped = dropped + filter_cross_extras(dual, lambda items: filter_findings(
@@ -2124,6 +2121,7 @@ def apply_patch():
 
         async def patched_run(self):
             """Run /review with conditional approval + auto-resolve + format enhancements."""
+            import asyncio
             self.git_provider._argus_review_body = None
 
             # Phase 1: Auto-resolve outdated threads before running review
@@ -2138,8 +2136,11 @@ def apply_patch():
                 except Exception as e:
                     print(f"[Argus] Could not dismiss old change requests: {e}")
             if pr_number:
-                resolved = auto_resolve_outdated_threads(
-                    self.git_provider, pr_number, BOT_LOGIN)
+                # It can call the model to judge replies, so it runs off the event loop,
+                # and those calls do not count as the review having succeeded or failed.
+                from argus_budget import outside_command
+                resolved = await asyncio.to_thread(
+                    outside_command, auto_resolve_outdated_threads, self.git_provider, pr_number, BOT_LOGIN)
                 if resolved:
                     print(f"[Argus] Pre-review: auto-resolved {resolved} outdated thread(s)")
 
@@ -2184,6 +2185,8 @@ def apply_patch():
                     if data and 'review' in data:
                         raw_findings = data['review'].get('key_issues_to_review', _MISSING)
                         findings, findings_valid = _normalize_findings(raw_findings)
+                        if getattr(self, "_argus_incomplete", False) or (dual and dual.get("partial_lines")):
+                            findings_valid = False
                         # A clean review also needs an explicit "no security
                         # concerns"; otherwise approval stays withheld.
                         if _security_review_required():
@@ -2315,14 +2318,17 @@ def apply_patch():
                           f"(iteration {iteration} > {_DOC_NITS_SUPPRESS_AFTER})")
 
             # Decide the review text; the event is always COMMENT (advice only)
-            event, reason = _decide_review_event(
-                findings, unresolved_threads, iteration,
-                has_inline_comments=bool(inline_comments),
-                no_new_code=no_new_code,
-                escalated_threads=escalated_threads,
-                thread_state_trusted=thread_state_trusted,
-                findings_valid=findings_valid,
-                security_concern=security_concern)
+            def decide(inline_count):
+                return _decide_review_event(
+                    findings, unresolved_threads, iteration,
+                    inline_count=inline_count,
+                    no_new_code=no_new_code,
+                    escalated_threads=escalated_threads,
+                    thread_state_trusted=thread_state_trusted,
+                    findings_valid=findings_valid,
+                    security_concern=security_concern)
+
+            event, reason = decide(len(inline_comments))
             if cross and dual["cross_state"] == "partial":
                 reason = "复核不完整，详见本次审查正文。"
             elif cross and dual["unverified"]:
@@ -2330,40 +2336,7 @@ def apply_patch():
             elif cross and (dual["confirmed_body"] or dual.get("cut")):
                 reason = "已核验的问题见审查正文和行内意见。"
 
-            # Collect config dotfiles pr-agent filtered out of diff_files
-            # (e.g. .gitignore — its split('.')[-1] token is in
-            # bad_extensions.default) so the footer can re-include them. Fully
-            # guarded: on any failure footer_extra stays [] and the footer is
-            # unchanged. Display only; .gitignore itself is no longer filtered
-            # (Argus #58), so it is already in diff_files and is not added here.
-            footer_extra = []
-            try:
-                token_ff = _get_github_token(self.git_provider)
-                if token_ff and pr_number:
-                    repo_ff = self.git_provider.repo
-                    fn_ff = repo_ff.full_name if hasattr(repo_ff, 'full_name') else str(repo_ff)
-                    diff_names = set()
-                    if diff_files:
-                        for _df in diff_files:
-                            _n = getattr(_df, 'filename', None)
-                            if _n:
-                                diff_names.add(_n)
-                    import requests as _req_ff
-                    auth_ff = {"Authorization": f"Bearer {token_ff}",
-                               "Accept": "application/vnd.github+json"}
-                    r_ff = _req_ff.get(
-                        f"https://api.github.com/repos/{fn_ff}/pulls/{pr_number}/files",
-                        headers=auth_ff, params={"per_page": 100}, timeout=15)
-                    if r_ff.status_code == 200:
-                        for _f in r_ff.json():
-                            _name = _f.get("filename", "")
-                            _base = _name.rsplit("/", 1)[-1]
-                            if (_base in _FOOTER_REINCLUDE_DOTFILES
-                                    and _name not in diff_names):
-                                footer_extra.append(_name)
-            except Exception as e:
-                footer_extra = []  # strict: any failure -> footer byte-for-byte unchanged
-                print(f"[Argus] Footer dotfile re-include failed (non-fatal): {e}")
+            footer_extra = _review_paths(self.git_provider)
 
             # Build enhanced review body (CodeRabbit-style)
             dual_section = second_model = None
@@ -2382,10 +2355,17 @@ def apply_patch():
                             second_model = dual.get("claude_model")
                 except Exception as e:
                     print(f"[Argus Dual] comparison section not built: {e}")
-            body_additions = build_review_body_additions(
-                findings, len(inline_comments), diff_files,
+            additions = partial(
+                build_review_body_additions, findings, len(inline_comments), diff_files,
                 extra_filenames=footer_extra,
-                dual_section=dual_section, second_model=second_model, show_models=not cross)
+                dual_section=dual_section, second_model=second_model, show_models=not cross,
+                sent=getattr(getattr(self, "token_handler", None), "_argus_sent", None))
+            body_additions = additions()
+
+            def fit(body):
+                """Leave out the names of the paths when the body is too long."""
+                return body if len(body) <= MAX_BODY_CHARS else body.replace(
+                    body_additions, additions(list_paths=False), 1)
 
             # Strip PR Reviewer Guide from repeat reviews (iteration >= 2: Argus has
             # already posted a review on this PR). This is about not repeating the
@@ -2400,6 +2380,10 @@ def apply_patch():
             if cross:
                 review_body = body_additions
             else:
+                if not findings_valid and not findings:
+                    # PR-Agent writes this for an empty list, which proves nothing here.
+                    review_body = review_body.replace("<strong>No major issues detected</strong>",
+                                                      f"<strong>{_INCOMPLETE.capitalize()}</strong>")
                 review_body = body_additions + "\n\n" + review_body
 
             # Append decision footer
@@ -2411,12 +2395,11 @@ def apply_patch():
                 review_body += f" | {len(escalated_threads)} escalated"
             if is_doc:
                 review_body += " | doc PR"
-            review_body += "*"
+            review_body = fit(review_body + "*")
 
             # Post unified review
             if cross:
                 from argus_dual import fresh_cross_head
-                import asyncio
                 if not await asyncio.to_thread(fresh_cross_head, self.git_provider, dual["head_sha"]):
                     original_publish_comment(self.git_provider, "本次审查的提交已更新或无法核对。请在当前提交重新触发审查。")
                     return result
@@ -2443,7 +2426,6 @@ def apply_patch():
                         # as one comment with the inline findings listed in it.
                         from argus_dual import fresh_cross_head
                         head = getattr(self.git_provider.last_commit_id, "sha", None)
-                        import asyncio
                         if not await asyncio.to_thread(fresh_cross_head, self.git_provider, head):
                             original_publish_comment(self.git_provider, "本次审查的提交已更新或无法核对。请在当前提交重新触发审查。")
                             return result
@@ -2454,32 +2436,38 @@ def apply_patch():
                         try:
                             original_publish_comment(
                                 self.git_provider,
-                                review_body + ("\n\n" + note + "\n\n" + listed if listed else ""))
+                                fit(review_body + ("\n\n" + note + "\n\n" + listed if listed else "")))
                         except Exception as fallback_error:
                             print(f"[Argus Cross] Fallback comment failed: {type(fallback_error).__name__}")
                         return result
                     print(f"[Argus Cross] Publication result could not be confirmed: {type(e).__name__}")
                     original_publish_comment(self.git_provider, "无法确认本次审查报告是否已发布。请先检查 PR 审查记录。")
                     return result
-                print(f"[Argus] Unified review failed ({e}), fallback to COMMENT")
+                # GitHub refuses the whole review when it does not accept one inline position.
+                status = getattr(e, "status", None)
+                refused = isinstance(status, int) and 400 <= status < 500
+                # The prompt for AI agents in the body lists every finding, posted inline or not.
+                without_inline = review_body.replace(
+                    f"posted: {len(inline_comments)}**", "posted: 0**", 1).replace(reason, decide(0)[1], 1)
+                print(f"[Argus] Unified review failed ({e}), trying once more"
+                      + (" without inline comments" if refused else ""))
                 try:
                     self.git_provider.pr.create_review(
                         commit=self.git_provider.last_commit_id,
-                        body=review_body,
+                        body=without_inline if refused else review_body,
                         event="COMMENT",
-                        comments=api_comments,
+                        comments=[] if refused else api_comments,
                     )
                 except Exception as e2:
                     print(f"[Argus] All posting failed ({e2})")
-                    original_publish_comment(self.git_provider, review_body)
+                    original_publish_comment(self.git_provider, without_inline)
 
             # Edit placeholder
             try:
                 if hasattr(self.git_provider, 'pr') and hasattr(self.git_provider.pr, 'comments_list'):
                     for c in getattr(self.git_provider.pr, 'comments_list', []):
                         if getattr(c, 'is_temporary', False):
-                            n = len(inline_comments)
-                            c.edit(f"💬 Review complete — **{n} findings** | {reason}")
+                            c.edit("💬 Review complete. See the report on this pull request.")
                             break
             except Exception:
                 try:

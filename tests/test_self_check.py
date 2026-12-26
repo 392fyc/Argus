@@ -295,8 +295,8 @@ class TestStableSignatures:
         found = self._blocked(str(tmp_path / "a.jsonl"), ["mercury-deploy[bot]"] * 20 + ["stranger"] * 4)
         assert found == []
         found = self._blocked(str(tmp_path / "b.jsonl"), ["mercury-deploy[bot]"] * 20 + ["stranger"] * 5)
-        assert len(found) == 1 and "stranger" in found[0].evidence[1]
-        assert "mercury-deploy" not in found[0].evidence[1]
+        assert len(found) == 1 and "stranger" in found[0].local_samples[0]
+        assert "mercury-deploy" not in found[0].local_samples[0]
 
     def test_error_spike_signature_ignores_count(self, tmp_path):
         s1, s2 = str(tmp_path / "a.jsonl"), str(tmp_path / "b.jsonl")
@@ -305,3 +305,140 @@ class TestStableSignatures:
         c1 = [c for c in analyze(sink_path=s1) if c.type == TYPE_ERROR_SPIKE]
         c2 = [c for c in analyze(sink_path=s2) if c.type == TYPE_ERROR_SPIKE]
         assert c1 and c2 and c1[0].signature == c2[0].signature
+
+
+def test_event_samples_go_to_the_log_and_not_to_the_public_report(tmp_path, monkeypatch, capsys):
+    import argus_self_check as sc
+    monkeypatch.delenv("ARGUS_SELF_CHECK_EXPECTED_ACTORS", raising=False)
+    sink = str(tmp_path / "events.jsonl")
+    events = [_make_event(EventType.ERROR, message="LOCAL_ONLY_SAMPLE") for _ in range(3)]
+    events += [_make_event(EventType.REQUEST_BLOCKED, actor="LOCAL_ONLY_SAMPLE") for _ in range(5)]
+    events += [_make_event(EventType.REPLY_CLASSIFIED, verdict="ACCEPT",
+                           thread_path=f"LOCAL_ONLY_SAMPLE/{i}") for i in range(3)]
+    _write_events(sink, events)
+    clusters = analyze(sink_path=sink)
+    assert len(clusters) == 3
+    for cluster in clusters:
+        title, body, _ = format_issue(cluster, "start", "end")
+        assert "LOCAL_ONLY_SAMPLE" not in title + body
+        assert cluster.evidence[0] in body
+        monkeypatch.setattr(sc, "analyze", lambda **_: [cluster])
+        monkeypatch.setattr("sys.argv", ["self-check", "--dry-run"])
+        with pytest.raises(SystemExit):
+            sc.main()
+        assert "LOCAL_ONLY_SAMPLE" in capsys.readouterr().out
+
+
+def test_the_log_keeps_the_thread_ids_and_one_line_per_problem(tmp_path, monkeypatch, capsys):
+    import argus_self_check as sc
+    sink = str(tmp_path / "events.jsonl")
+    _write_events(sink, [_make_event(EventType.REPLY_CLASSIFIED, verdict="ACCEPT", thread_id=f"PRRT_{i}",
+                                     thread_path="a\nb" + "x" * 3000) for i in range(3)])
+    clusters = analyze(sink_path=sink)
+    monkeypatch.setattr(sc, "analyze", lambda **_: clusters)
+    monkeypatch.setattr("sys.argv", ["self-check", "--dry-run"])
+    with pytest.raises(SystemExit):
+        sc.main()
+    out = capsys.readouterr().out
+    assert all(f"PRRT_{i}" in out for i in range(3)) and "a\nb" not in out
+
+
+def test_public_data_gap_omits_the_event_path(tmp_path):
+    sink = tmp_path / "LOCAL_ONLY_SAMPLE"
+    sink.touch()
+    cluster, = analyze(sink_path=str(sink))
+    _, body, _ = format_issue(cluster, "start", "end")
+    assert "zero events" in body and "LOCAL_ONLY_SAMPLE" not in body
+
+
+@pytest.mark.parametrize("outcomes", [[-1], [42, -1]])
+def test_failed_filing_never_reports_success(monkeypatch, outcomes):
+    import argus_self_check as sc
+    clusters = [ProblemCluster(TYPE_ERROR_SPIKE, SEVERITY_HIGH, "test") for _ in outcomes]
+    monkeypatch.setattr(sc, "analyze", lambda **kwargs: clusters)
+    monkeypatch.setattr(sc, "_is_duplicate", lambda *_: False)
+    results = iter(outcomes)
+    monkeypatch.setattr(sc, "_file_issue", lambda *_: next(results))
+    monkeypatch.setattr("sys.argv", ["self-check"])
+    with pytest.raises(SystemExit) as exited:
+        sc.main()
+    assert exited.value.code == 1
+
+
+def run_scheduler(tmp_path, state, elapsed=4, **extra):
+    """Run the real script ``elapsed`` days after 2026-01-01, with a stand-in for the analysis."""
+    import os
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    script = root / "scripts/run_self_check.sh"
+    (tmp_path / "events").write_text("{}", encoding="utf8")
+    (tmp_path / "state").write_text(state)
+    command = """
+    date() {
+      case "$1" in
+        +%s) echo "$NOW" ;;
+        -d) echo 100000 ;;
+        *) command date "$@" ;;
+      esac
+    }
+    python3() { echo "probe $*"; }
+    source "$1"
+    """
+    env = dict(os.environ, NOW=str(100000 + elapsed * 86400 + 90),
+               ARGUS_REPO_DIR=".", ARGUS_STATE_FILE="state", EVENTS_HOST_PATH="events",
+               ARGUS_SECRETS_FILE="secrets", DOCKER_CMD="false",
+               SKIP_DOCKER_WRAPPER="1", USE_DIRECT_PYTHON="1", SELF_CHECK_DAYS="3", **extra)
+    bash = shutil.which("bash")
+    if not bash or (os.name == "nt" and "system32" in bash.lower()):
+        pytest.skip("requires Bash on PATH (Git Bash on Windows)")
+    result = subprocess.run([bash, "-c", command, "test", script.as_posix()],
+                            cwd=tmp_path, capture_output=True, encoding="utf-8", env=env, timeout=15)
+    assert result.returncode == 0, (result.stderr, result.stdout)
+    return result.stdout
+
+
+STATE = '{"interval_days": 4, "last_run": "2026-01-01"}'
+
+
+@pytest.mark.parametrize("elapsed", [4, 7, 11])
+def test_scheduler_covers_time_since_last_run(tmp_path, elapsed):
+    out = run_scheduler(tmp_path, STATE, elapsed)
+    assert f"probe argus_self_check.py --days {elapsed + 1} " in out
+
+
+@pytest.mark.parametrize("state", ["", '{"interval_days": 4,'])
+def test_a_damaged_schedule_state_does_not_stop_the_check(tmp_path, state):
+    assert "probe argus_self_check.py --days 3 " in run_scheduler(tmp_path, state)
+    assert json.loads((tmp_path / "state").read_text())["last_run"]
+
+
+def test_direct_mode_runs_without_an_openai_key(tmp_path, monkeypatch):
+    for key in ("OPENAI_API_KEY", "GH_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    (tmp_path / "secrets").write_text("[github]\napp_id = 1\n")
+    assert "probe argus_self_check.py" in run_scheduler(tmp_path, STATE)
+
+
+def test_a_dry_run_leaves_the_schedule_alone(tmp_path):
+    out = run_scheduler(tmp_path, STATE, SELF_CHECK_DRY_RUN="1")
+    assert "--dry-run" in out
+    assert (tmp_path / "state").read_text() == STATE
+
+
+@pytest.mark.parametrize("distinct_pr", [True, False])
+def test_same_path_does_not_collapse_separate_threads(tmp_path, distinct_pr):
+    sink = str(tmp_path / "events.jsonl")
+    def event(i, kind):
+        e = _make_event(kind, verdict="ACCEPT", thread_path="src/app.py")
+        e.repo, e.pr_number = "org/repo", i if distinct_pr else 1
+        if not distinct_pr:
+            e.payload["thread_id"] = f"thread-{i}"
+        return e
+    events = [event(i, EventType.REPLY_CLASSIFIED) for i in range(4)]
+    _write_events(sink, events + [event(0, EventType.THREAD_RESOLVED)])
+    assert TYPE_RESOLUTION_GAP in [c.type for c in analyze(sink_path=sink)]
+    _write_events(sink, events + [event(i, EventType.THREAD_RESOLVED) for i in range(4)])
+    assert TYPE_RESOLUTION_GAP not in [c.type for c in analyze(sink_path=sink)]

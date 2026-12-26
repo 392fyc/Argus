@@ -374,3 +374,58 @@ def test_other_failures_get_no_settings_hint(hint_settings):
     hint_settings(300, "high")
     body = ab.failure_comment("review", ConnectionError("x"))
     assert "--config" not in body
+
+
+# sent: the request PR-Agent gets. It refuses --config.model=x there, and the answer is judged before the next review.
+@pytest.mark.parametrize("body,judge,sent", [
+    ("@argus-review review --config.model=x", False, "/review --config.model=x"),
+    ("/review", False, "/review"),
+    ('/review\n\n"--config.ai_timeout=600"', False, '/review\n\n"--config.ai_timeout=600"'),
+    ('/review\n"--config.model=x"', False, '/review\n"--config.model=x"'),
+    ("/review\n\u3000--config.model=x", False, "/review\n\u3000--config.model=x"),
+    ('/review --config.model="a\nb"', False, '/review --config.model="a\nb"'),
+    ("@argus-review explain --config.model=x", False, "/ask explain --config.model=x"),
+    ("@argus-review explain", True, "/ask explain"),
+    ("/ask why?\nThe caller checks it.", False, "/ask why?\nThe caller checks it."),
+    ("This case is handled in the caller.", True, None),
+    ("/api/v1/github_webhooks is protected by the guard.", True, None),
+    ("@argus-review /api/v1/github_webhooks is protected by the guard.", True, None),
+    ("/health is protected when --auth=on is set.", True, None),
+    ("Fixed in abc1234.\n@argus-review review", True, "/review"),
+    ("Fixed in abc1234.\n@argus-review review --config.model=x", False, "/review --config.model=x"),
+    ("/review -i\r\n\r\nThe /ask command now refuses\r\n--auth=on", True, "/review -i\r\n\r"),
+    ("/review\n> quoted\n--config.ai_timeout=600\nFixed in abc1234.", True, "/review\n--config.ai_timeout=600"),
+    ("/review\n-i \\\n--config.ai_timeout=600\n-已修复", True, "/review\n-i \\\n--config.ai_timeout=600"),
+    ('/review\n--config.model="a\n> b"', False, '/review\n--config.model="a\n> b"'),
+    ("/review\n-i#comment\\\nFixed in abc1234.", True, "/review\n-i#comment\\"),
+    ("/review \\\n\nFixed in abc1234.", True, "/review \\\n"),
+    ("> quoted\n/review", True, None),
+    ("@argus-review review\nFixed our switch:\n```\n--auth=on\n```", True, "/review"),
+    ("@argus-review help\nHow do I use /ask?", True, "/help"),
+    ("/review --config.model=x\n\nFixed in abc1234.", False, "/review --config.model=x"),
+])
+def test_reply_routing(monkeypatch, body, judge, sent):
+    import ast
+    import threading
+    from unittest.mock import Mock
+    import mention_rewrite as mr
+
+    calls, dispatched = [], []
+    async def original(payload, *_):
+        dispatched.append(payload["comment"]["body"])
+
+    ga = SimpleNamespace(handle_comments_on_pr=original)
+    monkeypatch.setitem(sys.modules, "pr_agent.servers", SimpleNamespace(github_app=ga))
+    # Load only the wrapper, without starting the application.
+    tree = ast.parse((REPO_ROOT / "entrypoint-guard.py").read_text(encoding="utf8"))
+    tree.body = [node for node in tree.body if getattr(node, "name", "") == "_patch_mention_handler"]
+    namespace = {**vars(mr), "emitter": Mock(), "EventType": Mock(),
+                 "_handle_reply_to_argus": lambda *_: calls.append(threading.get_ident())}
+    exec(compile(tree, "entrypoint-guard.py", "exec"), namespace)
+    namespace["_patch_mention_handler"]()
+    payload = {"comment": {"in_reply_to_id": 7, "body": body}}
+    asyncio.run(ga.handle_comments_on_pr(payload, "comment", "alice", 1, "created", {}, None))
+    # A reply without a request ends here, even when it starts with a path.
+    assert dispatched == ([sent] if sent else [])
+    assert len(calls) == int(judge)
+    assert threading.get_ident() not in calls

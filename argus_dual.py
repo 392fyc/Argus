@@ -53,7 +53,7 @@ STATUS_TEXT = {
     "ok": "完成",
     "disabled": "未启用",
     "no_key": "未配置 API 密钥",
-    "budget": "额度已用完或未设上限",
+    "budget": "额度已用完、未设上限或账本不可用",
     "quota": "服务商报告额度用完",
     "timeout": "超时",
     "refusal": "模型拒绝回答",
@@ -365,13 +365,13 @@ def _load(text, load_yaml):
 
 
 def _parse(text, load_yaml):
-    """(data, findings) when the answer holds a valid key_issues_to_review, else None."""
+    """Return data, usable findings and completeness, or None for an unusable answer."""
     from patch_suggestion_format import _MISSING, _normalize_findings
     data = _load(text, load_yaml)
     if data is None:
         return None
     findings, valid = _normalize_findings(data["review"].get("key_issues_to_review", _MISSING))
-    return (data, strip_internal(findings)) if valid else None
+    return (data, strip_internal(findings), valid) if valid or findings else None
 
 
 INTERNAL_KEYS = ("argus_source", "argus_versions")
@@ -673,6 +673,9 @@ def merge_predictions(gpt_text, claude_text, load_yaml, gpt_status="ok", claude_
     stats = {"gpt_status": gpt_status, "claude_status": claude_status,
              "gpt_findings": len(g[1]) if g else 0, "claude_findings": len(c[1]) if c else 0,
              "both": 0, "gpt_only": 0, "claude_only": 0}
+    partial = [name for name, line in (("GPT", g), ("Claude", c)) if line and not line[2]]
+    if partial:
+        stats["partial_lines"] = partial
     # Security is read from both answers, also one whose finding list is unusable.
     texts = {SOURCE_GPT: gpt_text, SOURCE_CLAUDE: claude_text}
     loaded = {k: _load(t, load_yaml) if t else None for k, t in texts.items()}
@@ -738,6 +741,8 @@ def comparison_section(stats, gpt_model, claude_model, cut=()):
              "",
              f"两线一致 {stats.get('both', 0)} 条，仅 GPT {stats.get('gpt_only', 0)} 条，"
              f"仅 Claude {stats.get('claude_only', 0)} 条。"]
+    if stats.get("partial_lines"):
+        lines.append("、".join(stats["partial_lines"]) + " 的输出不完整，仅保留可解析的意见。")
     usable = [stats.get("gpt_status") == "ok", stats.get("claude_status") == "ok"]
     if sum(usable) == 1:
         lines.append("")
@@ -1154,7 +1159,7 @@ async def _cross_prediction(reviewer, model, config, initial, prompt, head, dead
     require_security = _security_review_required()
     status = []
     for line, value, raw in zip(parsed, payloads, initial):
-        ready = line and (not require_security or _security_text(line[0]["review"]) is not None)
+        ready = line and line[2] and (not require_security or _security_text(line[0]["review"]) is not None)
         status.append(_line_status(raw) if value is None else ("ok" if ready else "unparsed"))
     raw_reviews = [data["review"] for data in (_load(value, load_yaml) for value in payloads) if data]
     security_answers = [_security_text(review) for review in raw_reviews]

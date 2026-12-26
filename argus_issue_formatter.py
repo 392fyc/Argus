@@ -105,15 +105,15 @@ def format_issue(
 
 ## Suggested next step
 
-1. Pull recent structured events: `python argus_self_check.py --days 3 --dry-run`
+1. Preview self-check findings for the last three days: `python argus_self_check.py --days 3 --dry-run`
 2. Inspect the relevant event type in the jsonl sink
 3. Confirm or refute the hypothesis before filing a fix PR
 
 ## Labels
 
 This issue is tagged `source:self-check` — it was generated automatically.
-To suppress future reports of this type, resolve or close this Issue
-(the dedup check will not re-file while an open Issue with the same signature exists).
+The self-check skips a report if it finds an open Issue with the same signature,
+so closing this Issue allows another report if the problem recurs.
 """
 
     labels = [

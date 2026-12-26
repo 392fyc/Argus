@@ -2,6 +2,7 @@
 writes, concurrency, damaged files), pricing, quota errors, the one-time notice."""
 
 import asyncio
+import contextlib
 import json
 import math
 import pathlib
@@ -290,7 +291,7 @@ def test_cap_boundary_is_inclusive(ledger):
 def test_new_period_clears_spending_the_flag_and_the_notice(ledger, clock):
     ledger.record_cost(12)
     ledger.mark_exhausted()
-    assert ledger.claim_notification() is True
+    assert ledger.claim_notice() == 1
     clock.now = at(2026, 12, 14, 23, 59, 59)
     with pytest.raises(ab.BudgetExhausted):
         ledger.check()                       # still the old period one second before
@@ -300,7 +301,7 @@ def test_new_period_clears_spending_the_flag_and_the_notice(ledger, clock):
     assert state["spent_usd"] == 0 and state["exhausted"] is False and state["notified"] is False
     assert datetime.fromisoformat(state["period_start"]) == at(2026, 12, 15)
     ledger.record_cost(11)
-    assert ledger.claim_notification() is True  # a new period may announce again
+    assert ledger.claim_notice() == 1  # a new period may announce again
 
 
 def test_a_clock_that_steps_back_does_not_reopen_a_spent_budget(ledger, clock):
@@ -359,8 +360,8 @@ def test_binary_garbage_in_the_ledger_counts_as_used_up(ledger):
 
 def test_damaged_ledger_notice_is_sent_once_per_process(ledger):
     pathlib.Path(ledger.path).write_text("{", encoding="utf-8")
-    assert ledger.claim_notification() is True
-    assert ledger.claim_notification() is False
+    assert ledger.claim_notice() == 1
+    assert ledger.claim_notice() == 0
 
 
 def test_unwritable_location_stops_calls(tmp_path, clock):
@@ -441,24 +442,24 @@ def test_exactly_one_thread_wins_the_notice(ledger):
     wins = []
 
     def claim():
-        wins.append(ledger.claim_notification())
+        wins.append(ledger.claim_notice())
 
     threads = [threading.Thread(target=claim) for _ in range(12)]
     [t.start() for t in threads]
     [t.join() for t in threads]
-    assert wins.count(True) == 1
+    assert sorted(wins) == [0] * 11 + [1]
 
 
 def test_the_notice_is_remembered_across_restarts(ledger, tmp_path, clock):
     ledger.record_cost(11)
-    assert ledger.claim_notification() is True
+    assert ledger.claim_notice() == 1
     again = ab.BudgetLedger(path=ledger.path, config=CFG, clock=clock)  # a new process
-    assert again.claim_notification() is False
+    assert again.claim_notice() == 0
 
 
 def test_no_notice_while_budget_remains(ledger):
     ledger.record_cost(1)
-    assert ledger.claim_notification() is False
+    assert ledger.claim_notice() == 0
 
 
 # ── quota errors ──────────────────────────────────────────────────
@@ -1098,3 +1099,229 @@ def test_the_budget_notice_also_runs_off_the_event_loop_thread(ledger, monkeypat
     finally:
         ab.set_poster(None)
     assert seen["thread"] != seen["loop_thread"]
+
+
+@pytest.mark.parametrize("op", ["charge", "exhausted"])
+def test_pending_charge_survives_write_failure(ledger, monkeypatch, op):
+    ledger.record_cost(9)
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "_write", lambda _: (_ for _ in ()).throw(OSError("busy")))
+        if op == "charge":
+            ledger.record_cost(1.5)
+        else:
+            ledger.mark_exhausted()
+        assert ledger.is_exhausted()
+    assert ledger.is_exhausted()
+    assert ledger.is_exhausted()
+    assert ledger.snapshot()[0] == (10.5 if op == "charge" else 9)
+
+
+def test_pending_charge_stays_in_its_period(ledger, clock, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "_write", lambda _: (_ for _ in ()).throw(OSError("busy")))
+        ledger.record_cost(12)
+    clock.now = at(2026, 12, 16)
+    ledger.check()
+    assert ledger.snapshot()[0] == 0
+
+
+@pytest.mark.parametrize("stored", [True, False])
+@pytest.mark.parametrize("before,locked,spent", [
+    (at(2026, 12, 14, 23, 59, 59), at(2026, 12, 15), 0.5),    # the reset passes: older amounts stay out
+    (at(2026, 12, 15), at(2026, 12, 14, 23, 59, 59), 12.5),   # the clock steps back: the period stays used up
+])
+def test_the_clock_under_the_lock_decides_the_period(ledger, clock, monkeypatch, stored, before, locked, spent):
+    with monkeypatch.context() as patch:
+        if not stored:
+            patch.setattr(ledger, "_write", lambda _: (_ for _ in ()).throw(OSError("busy")))
+        ledger.record_cost(12)
+        ledger.mark_exhausted()
+    clock.now, file_lock = before, ab._file_lock
+
+    @contextlib.contextmanager
+    def lock_after_a_wait(path):
+        with file_lock(path):
+            clock.now = locked
+            yield
+
+    monkeypatch.setattr(ab, "_file_lock", lock_after_a_wait)
+    ledger.record_cost(0.5)
+    assert ledger.snapshot()[0] == spent
+    assert ledger.is_exhausted() == (spent > 10)
+
+
+@pytest.mark.parametrize("failure", ["_read", "_write"])
+def test_a_failed_charge_keeps_the_period_read_under_the_lock(ledger, clock, monkeypatch, failure):
+    ledger.record_cost(4)
+    clock.now = at(2026, 12, 15)
+
+    def busy(*_):
+        clock.now = at(2026, 12, 14, 23, 59, 59)   # steps back while the file is in use
+        raise OSError("busy")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, failure, busy)
+        ledger.record_cost(3)
+    ledger.record_cost(8)
+    clock.now = at(2026, 12, 15)
+    assert ledger.snapshot()[0] == 11
+    assert ledger.is_exhausted()
+
+
+@pytest.mark.parametrize("op", ["charge", "exhausted"])
+def test_an_old_amount_stays_out_of_the_period_another_process_began(ledger, clock, monkeypatch, op):
+    other = ab.BudgetLedger(path=ledger.path, config=CFG, clock=clock)
+    clock.now = before = at(2026, 12, 14, 23, 59, 59)
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "_write", lambda *_: (_ for _ in ()).throw(OSError("busy")))
+        if op == "charge":
+            ledger.record_cost(3)
+        else:
+            ledger.mark_exhausted()
+    clock.now = at(2026, 12, 15)
+    other.record_cost(1)
+    clock.now = before   # the clock steps back
+    ledger.record_cost(0.5)
+    clock.now = at(2026, 12, 15)
+    assert other.snapshot()[0] == 1.5
+    assert not other.is_exhausted()
+
+
+def test_an_error_while_closing_the_lock_file_charges_once(ledger, monkeypatch):
+    class LockFile:
+        def __init__(self, file):
+            self._file = file
+
+        def __getattr__(self, name):
+            return getattr(self._file, name)
+
+        def close(self):
+            self._file.close()
+            raise OSError("close")
+
+    def open_file(path, *args, **kwargs):
+        file = open(path, *args, **kwargs)
+        return LockFile(file) if str(path).endswith(".lock") else file
+
+    monkeypatch.setattr(ab, "open", open_file, raising=False)
+    assert ledger.record_cost(3) == 3
+    assert ledger.snapshot()[0] == 3
+    assert not ledger.is_exhausted()
+
+
+def test_charge_after_clock_step_back(ledger, clock):
+    ledger.record_cost(9)
+    clock.now = at(2026, 11, 1)
+    ledger.record_cost(1.5)
+    assert ledger.snapshot()[0] == 10.5
+    assert ledger.is_exhausted()
+
+
+@pytest.mark.parametrize("op", ["charge", "exhausted"])
+@pytest.mark.parametrize("failure", ["_read", "_write"])
+@pytest.mark.parametrize("retry", ["check", "record"])
+def test_step_back_then_fault_then_recovery(ledger, clock, monkeypatch, op, failure, retry):
+    ledger.record_cost(9)
+    clock.now = at(2026, 11, 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, failure, lambda *_: (_ for _ in ()).throw(OSError("busy")))
+        if op == "charge":
+            ledger.record_cost(1.5)
+        else:
+            ledger.mark_exhausted()
+    clock.now = at(2026, 11, 20)
+    if retry == "record":
+        ledger.record_cost(0.25)
+    assert ledger.is_exhausted()
+    expected = 10.5 if op == "charge" else 9
+    assert ledger.snapshot()[0] == expected + (0.25 if retry == "record" else 0)
+    assert read_ledger(ledger)["exhausted"] == (op == "exhausted")
+
+
+@pytest.mark.parametrize("op", ["charge", "exhausted"])
+@pytest.mark.parametrize("later", [0, 0.25, 8])
+def test_new_period_amount_survives_a_failed_write_and_a_step_back(ledger, clock, monkeypatch, op, later):
+    ledger.record_cost(4)
+    clock.now = at(2026, 12, 15, 0, 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "_write", lambda *_: (_ for _ in ()).throw(OSError("busy")))
+        if op == "charge":
+            ledger.record_cost(3)
+        else:
+            ledger.mark_exhausted()
+    clock.now = at(2026, 12, 14, 23, 59)
+    if later:
+        ledger.record_cost(later)
+    spent = (3 if op == "charge" else 0) + later
+    for now in (clock.now, at(2026, 12, 20)):   # the cap holds while the clock is behind, and afterwards
+        clock.now = now
+        assert ledger.is_exhausted() == (op == "exhausted" or spent >= 10)
+        assert ledger.next_reset() == at(2027, 1, 15)
+    assert ledger.snapshot() == (spent, at(2026, 12, 15))
+
+
+@pytest.mark.parametrize("action", ["snapshot", "failed_check"])
+def test_uncommitted_future_period_does_not_reopen_quota(ledger, clock, action, monkeypatch):
+    ledger.record_cost(11)
+    clock.now = at(2026, 12, 16)
+    if action == "snapshot":
+        ledger.snapshot()
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(ledger, "_write", lambda *_: (_ for _ in ()).throw(OSError("busy")))
+            with pytest.raises(ab.BudgetExhausted):
+                ledger.check()
+    clock.now = at(2026, 11, 20)
+    assert ledger.is_exhausted()
+    assert read_ledger(ledger)["spent_usd"] == 11
+
+
+def test_a_ledger_failure_during_a_run_is_not_called_a_used_up_budget(ledger, monkeypatch, posted):
+    async def loses_the_ledger(self, pr_url, request, notify=None):
+        monkeypatch.setattr(ledger, "_write", lambda _: (_ for _ in ()).throw(OSError("busy")))
+        ledger.record_cost(1)
+        return True
+
+    agent_cls = type("PRAgent", (FakeAgent,), {"_handle_request": loses_the_ledger})
+    monkeypatch.setattr(ab, "_load_runtime", lambda: (SimpleNamespace(acompletion=_noop), agent_cls))
+    ab.apply_patch(lambda: ledger)
+    run(agent_cls()._handle_request("https://github.com/a/b/pull/9", "/review"))
+    assert len(posted) == 1 and "账本" in posted[0][3] and "额度已用完" not in posted[0][3]
+
+
+def test_a_ledger_failure_leaves_the_used_up_notice_for_later(ledger, monkeypatch, posted):
+    _, agent_cls, _ = wire(ledger, monkeypatch)
+    ledger.record_cost(10)
+
+    def fail():
+        raise ab.BudgetExhausted("budget ledger X is not usable: busy", next_reset=ledger.next_reset())
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "check", fail)
+        for _ in range(2):
+            run(agent_cls()._handle_request("https://github.com/a/b/pull/9", "/review"))
+    for _ in range(2):
+        run(agent_cls()._handle_request("https://github.com/a/b/pull/9", "/review"))
+    assert ["额度已用完" in body for *_, body in posted] == [False, True]
+
+
+@pytest.mark.parametrize("fault", ["unusable", "not usable"])
+def test_public_notice_never_echoes_a_ledger_failure(ledger, fault):
+    detail = f"budget ledger PRIVATE_PATH is {fault}: PRIVATE_DETAIL"
+    text = ab.exhausted_comment(None, CFG, ledger.next_reset(), detail)
+    assert "PRIVATE_" not in text
+    assert "账本" in text
+    assert "下次重置" not in text and "额度已用完" not in text
+
+
+def test_ledger_error_does_not_claim_an_ask_was_rerouted(ledger, posted, monkeypatch):
+    _, agent_cls, _ = wire(ledger, monkeypatch)
+    monkeypatch.setattr(ab, "review_alternate_available", lambda: True)
+    def fail():
+        raise ab.BudgetExhausted("budget ledger PRIVATE is unusable", next_reset=ledger.next_reset())
+    monkeypatch.setattr(ledger, "check", fail)
+    assert run(agent_cls()._handle_request("https://github.com/a/b/pull/1", "/ask why")) is False
+    assert len(posted) == 1
+    body = posted[0][3]
+    assert "本次由" not in body and "PRIVATE" not in body
+    assert "review" in body and "其他" in body

@@ -18,7 +18,9 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from mention_rewrite import should_rewrite_mention, rewrite_mention  # noqa: E402
+import pytest  # noqa: E402
+
+from mention_rewrite import only_command, should_rewrite_mention, rewrite_mention  # noqa: E402
 
 
 # ── should_rewrite_mention ────────────────────────────────────────
@@ -171,3 +173,50 @@ def test_freeform_multiword_question_preserved():
     cmd, method = rewrite_mention("@argus-review is this thread safe under concurrency?")
     assert cmd == "/ask is this thread safe under concurrency?"
     assert method == "freeform-ask-fallback"
+
+
+def test_other_handles_and_email_addresses_are_not_triggers():
+    for text in ("@argus-reviewer review", "@argus-review-team hello", "name@argus-review.example",
+                 "ops!@argus-review.example"):
+        assert not should_rewrite_mention(text)
+    for text in ("Thanks, @Argus-Review[bot] review", "One more look please, @argus-review."):
+        assert should_rewrite_mention(text)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("/review", True),
+    ("/ask why is this unsafe?", True),
+    ("@argus-review review -i", True),
+    ("@argus-review\nreview", True),
+    ("@argus-review /config", True),
+    ("> the finding, quoted\n\n@argus-review review", True),
+    ("> ![image](https://example.com/a.png)\n/ask what does this show?", True),
+    ("/api/v1/github_webhooks is protected by the guard.", False),
+    ("@argus-review /api/v1/github_webhooks is protected by the guard.", False),
+    ("@argus-review the caller checks this.", False),
+    ("@argus-review test coverage for this came with abc1234.", False),
+    ("Fixed in abc1234.\n@argus-review review", False),
+    ("/review\r\n\r\nFixed in abc1234.", False),
+    ("@argus-review /config\nFixed in abc1234.", False),
+    ("/review -i\n> the finding, quoted\n\n\"--config.ai_timeout=600\"", True),
+    ("/review\n- Fixed in abc1234.", False),   # a list item is no option
+    ("/review\n# Fixed", False),               # nor is a heading, which PR-Agent skips
+    ("/review\nThe 5\" case is checked.", False),
+    ("/review\n-已修复，见abc1234", False),    # a list item without spaces
+    ("/review\n\u3000--config.ai_timeout=600\n\u3000\n\u00a0-i", True),   # PR-Agent strips each option
+    ("/review\n\" --config.ai_timeout=600\"", True),
+    ("/review\n-i \\\r\n--config.ai_timeout=600 \\\n--config.reasoning_effort=low", True),   # a backslash takes in the next line
+    ("/review --config.model=\"a\nb\"\n-i", True),    # and so does an open quote
+    ("/review\n--config.model=\"a\nb\"\nFixed in abc1234.", False),
+    ("/review\n> says \"the caller\nIt says \"the guard\" now.", False),   # but not one in a quoted line
+    ("/review\n# The 5\" case\n--config.reasoning_effort=\"low\"", False),   # or in a heading
+    ("/review\n--config.model=\"a\n> b\"", True),   # a ">" inside a value is no quoted line
+    ("/review\n-i \\\n", True),
+    ("/review\n\u3000\u3000#90 is fixed.", False),
+    ("/ask why is this unsafe?\nThe caller checks it.", True),   # all of it is the question
+    ("@argus-review review\nFixed in abc1234.", False),
+    ("This case is handled in the caller.", False),
+    (None, False),
+])
+def test_only_command_leaves_every_answer_in_words(body, expected):
+    assert only_command(body) is expected

@@ -404,7 +404,8 @@ def _file_lock(lock_path, timeout=10.0):
                     import fcntl
                     fcntl.flock(handle, fcntl.LOCK_UN)
     finally:
-        handle.close()
+        with contextlib.suppress(OSError):  # the work under the lock is done
+            handle.close()
 
 
 class _LedgerCorrupt(Exception):
@@ -420,6 +421,8 @@ class BudgetLedger:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._thread_lock = threading.RLock()
         self._degraded = None      # reason string while the ledger cannot be written
+        self._last_period = None  # last known disk period
+        self._pending = None  # period, unrecorded spend and provider stop in this worker
         self._notified_mem = set()  # periods already announced by this process
 
     # -- low level ---------------------------------------------------
@@ -493,34 +496,45 @@ class BudgetLedger:
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, self.path)
+            self._last_period = state.period_start
+            self._pending = self._degraded = None  # _current() put it into the state
         finally:
             with contextlib.suppress(OSError):
                 os.remove(tmp)
 
-    def _current(self):
-        """Load the state for the current period (rolling over if needed).
+    def _current(self, now=None):
+        """The state in effect: the one on disk plus what this worker still has to write.
 
-        Returns (state, changed): changed means the in-memory state differs
-        from what is on disk and should be saved. Raises _LedgerCorrupt.
+        Returns (state, changed): changed means it differs from what is on
+        disk and should be saved. Raises _LedgerCorrupt.
         """
-        now = self._clock()
-        start, _ = period_bounds(now, self.config)
-        state = self._read()
-        if state is None:
-            return self._fresh_state(start), True
-        if state.period_start.astimezone(timezone.utc) < start.astimezone(timezone.utc):
+        # The newest period of the clock, the ledger and the unwritten amounts is in effect
+        # (a clock that stepped backwards must not reopen a spent budget).
+        start, _ = period_bounds(now or self._clock(), self.config)
+        state, pending = self._read(), self._pending
+        if state is not None:
+            self._last_period = state.period_start
+            start = max(start, state.period_start)
+        if pending is not None:
+            start = max(start, pending.period_start)
+        changed = state is None or state.period_start < start
+        if changed:
             # A new period began: spending, the used-up flag and the notice all reset.
-            return self._fresh_state(start), True
-        # A stored period that is not older than the current one is kept as it
-        # is (a clock that stepped backwards must not reopen a spent budget).
-        return state, False
+            state = self._fresh_state(start)
+        if pending is not None and pending.period_start >= start:
+            state.spent_usd += pending.spent_usd
+            state.exhausted |= pending.exhausted
+            changed = True
+        return state, changed
 
     def _is_spent(self, state):
         cap = self.config.monthly_usd
         return cap is None or state.exhausted or state.spent_usd >= cap
 
     def next_reset(self):
-        return period_bounds(self._clock(), self.config)[1]
+        """The end of the period in effect: the stored one when the clock is behind it."""
+        now = self._clock()
+        return period_bounds(max(now, self._last_period or now), self.config)[1]
 
     # -- public operations -------------------------------------------
 
@@ -534,8 +548,7 @@ class BudgetLedger:
                     raise BudgetExhausted(f"budget ledger {self.path} is unusable: {e}",
                                           next_reset=self.next_reset())
                 if changed or self._degraded:
-                    self._write(state)  # also probes that the ledger is writable
-                    self._degraded = None
+                    self._write(state)
                 if self._is_spent(state):
                     # The reason can reach a public PR comment: no amounts in it (Argus #65).
                     if self.config.monthly_usd is None:
@@ -559,38 +572,32 @@ class BudgetLedger:
         except BudgetExhausted:
             return True
 
+    def _record(self, usd=0.0, exhausted=False):
+        usd, now = max(float(usd), 0.0), None
+        with self._thread_lock:
+            try:
+                with self._locked():
+                    now = self._clock()  # one reading decides the period, also when the file fails
+                    state, _ = self._current(now)
+                    state.spent_usd += usd
+                    state.exhausted |= exhausted
+                    self._write(state)
+                    return state.spent_usd
+            except (_LedgerCorrupt, OSError, TimeoutError) as e:
+                print(f"[Argus Budget] ledger update pending: {e}")
+                start, _ = period_bounds(now or self._clock(), self.config)
+                start = max(start, self._last_period or start)
+                if self._pending is None or self._pending.period_start < start:
+                    self._pending = self._fresh_state(start)
+                self._pending.spent_usd += usd
+                self._pending.exhausted |= exhausted
+                return None
+
     def record_cost(self, usd):
-        """Add ``usd`` to this period's spending."""
-        try:
-            with self._locked():
-                state, _ = self._current()
-                state.spent_usd += max(float(usd), 0.0)
-                self._write(state)
-                self._degraded = None
-                return state.spent_usd
-        except _LedgerCorrupt as e:
-            print(f"[Argus Budget] cost not recorded, ledger unusable: {e}")
-        except (OSError, TimeoutError) as e:
-            # Spending could not be recorded: refuse further calls until a
-            # write succeeds again (check() re-probes).
-            self._degraded = f"ledger not writable: {e}"
-            print(f"[Argus Budget] cost not recorded: {e}")
-        return None
+        return self._record(usd)
 
     def mark_exhausted(self):
-        """Record that the provider says the quota is gone for this period."""
-        try:
-            with self._locked():
-                state, _ = self._current()
-                state.exhausted = True
-                self._write(state)
-        except (_LedgerCorrupt, OSError, TimeoutError) as e:
-            self._degraded = f"could not record exhaustion: {e}"
-            print(f"[Argus Budget] could not record exhaustion: {e}")
-
-    def claim_notification(self) -> bool:
-        """True when the caller should try to post the notice now (see claim_notice)."""
-        return self.claim_notice() > 0
+        self._record(exhausted=True)
 
     def confirm_notification(self):
         """Record that the notice was posted, so it is never tried again this period."""
@@ -619,7 +626,7 @@ class BudgetLedger:
                     # No readable ledger to record the notice in: once per process.
                     return self._claim_in_memory("corrupt")
                 if not self._is_spent(state):
-                    return False
+                    return 0
                 key = state.period_start.isoformat()
                 if state.notified or key in self._notified_mem:
                     return 0
@@ -638,10 +645,11 @@ class BudgetLedger:
 
     def _claim_in_memory(self, key):
         """Fallback when the ledger cannot hold the notice state: once per process."""
-        if key in self._notified_mem:
-            return 0
-        self._notified_mem.add(key)
-        return 1
+        with self._thread_lock:
+            if key in self._notified_mem:
+                return 0
+            self._notified_mem.add(key)
+            return 1
 
     def snapshot(self):
         """(spent_usd or None, period_start or None) for messages; never raises."""
@@ -707,6 +715,15 @@ def note_command_failed(error):
     if state is not None:
         state["error"] = error
         state["succeeded"] = 0
+
+
+def outside_command(func, *args):
+    """Run a side task whose model results say nothing about the running command."""
+    token = _run_state.set(None)
+    try:
+        return func(*args)
+    finally:
+        _run_state.reset(token)
 
 
 def _note_outcome(error):
@@ -817,6 +834,11 @@ def parse_pr_url(pr_url):
     return (m.group(1), m.group(2), int(m.group(3))) if m else None
 
 
+def _is_ledger_failure(reason):
+    """True when model calls stop because the ledger cannot be used, not because the budget is spent."""
+    return bool(reason) and reason.startswith("budget ledger ")
+
+
 def exhausted_comment(spent_usd, config: BudgetConfig, next_reset, reason="",
                       review_continues=False):
     # Posted on public pull requests: the amounts stay in the host's log and ledger (Argus #65).
@@ -831,13 +853,16 @@ def exhausted_comment(spent_usd, config: BudgetConfig, next_reset, reason="",
             + (continues if review_continues else
                "Argus 不审查此 PR 或其他 PR，本期内也不会再发这条提示。")
         )
+    if _is_ledger_failure(reason):
+        return ("⚠️ **Argus 账本暂不可用，请维护者检查主机日志。**"
+                + (" GPT 线路暂停，仅 review 可以转由 Claude 审查，其他命令不能转交。" if review_continues else " 审查暂时停止。"))
     return (
         "⚠️ **Argus 本期审查额度已用完**\n\n"
         + ("本期内" + continues if review_continues else
            "本期内 Argus 不再审查此 PR 或其他 PR，也不会再发这条提示。")
         + "\n\n"
         f"下次重置：{next_reset.strftime('%Y-%m-%d %H:%M')}（{config.timezone}）。"
-        + (f"\n\n原因：{reason}" if reason else "")
+        + (f"\n\n原因：{reason}" if reason in ("budget used up", "provider reported the quota used up") else "")
     )
 
 
@@ -876,8 +901,11 @@ def notify_once(ledger: BudgetLedger, pr_url, reason=""):
     may be tried again by a later request, a limited number of times per period
     (MAX_NOTICE_ATTEMPTS, spaced NOTICE_RETRY_SECONDS apart). The event is
     written on the first attempt only. Returns True when this call posted it.
+    A ledger that cannot be used gets its own notice, once per process, and
+    leaves the notice of the period for a budget that is really used up.
     """
-    attempt = ledger.claim_notice()
+    ledger_failed = _is_ledger_failure(reason)
+    attempt = ledger._claim_in_memory("failure") if ledger_failed else ledger.claim_notice()
     if not attempt:
         return False
     spent, start = ledger.snapshot()
@@ -890,11 +918,12 @@ def notify_once(ledger: BudgetLedger, pr_url, reason=""):
                      spent_usd=spent, monthly_usd=ledger.config.monthly_usd,
                      period_start=start.isoformat() if start else None,
                      next_reset=next_reset.isoformat(), reason=reason)
-        print(f"[Argus Budget] budget used up ({reason or 'cap reached'}; spent {spent}, "
+        print(f"[Argus Budget] model calls stopped ({reason or 'cap reached'}; spent {spent}, "
               f"cap {ledger.config.monthly_usd}); "
               f"next reset {next_reset.isoformat()}")
     if not parsed:
-        ledger.confirm_notification()  # no PR to comment on: nothing more to try
+        if not ledger_failed:
+            ledger.confirm_notification()  # no PR to comment on: nothing more to try
         return True
     try:
         _poster(parsed[0], parsed[1], parsed[2],
@@ -905,7 +934,8 @@ def notify_once(ledger: BudgetLedger, pr_url, reason=""):
         emitter.emit(EventType.ERROR, pr_number=number, repo=owner_repo,
                      message=f"budget notice not posted (attempt {attempt}): {e}")
         return False
-    ledger.confirm_notification()
+    if not ledger_failed:
+        ledger.confirm_notification()
     return True
 
 
@@ -1184,10 +1214,14 @@ def apply_patch(ledger_getter=None):
         # failure during this run is only visible afterwards. The notices make
         # blocking GitHub calls, so they run in a worker thread and do not stall
         # other commands on the event loop (Argus #56).
-        if ledger.is_exhausted():
-            await asyncio.to_thread(notify_once, ledger, pr_url, "budget used up during this run")
-        elif state["error"] is not None and state["succeeded"] == 0:
-            await asyncio.to_thread(notify_model_failure, pr_url, request, state["error"], started_at)
+        try:
+            ledger.check()
+        except BudgetExhausted as e:
+            reason = e.reason if _is_ledger_failure(e.reason) else "budget used up during this run"
+            await asyncio.to_thread(notify_once, ledger, pr_url, reason)
+        else:
+            if state["error"] is not None and state["succeeded"] == 0:
+                await asyncio.to_thread(notify_model_failure, pr_url, request, state["error"], started_at)
         return result
 
     setattr(guarded_handle, _PATCH_MARKER, True)
