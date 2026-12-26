@@ -315,7 +315,7 @@ def publish(monkeypatch):
         prediction = {"review": {"key_issues_to_review": list(issues), "security_concerns": "No"}}
         asyncio.run(PRReviewer.run(SimpleNamespace(
             git_provider=provider, _argus_incomplete=incomplete, prediction=yaml.safe_dump(prediction),
-            patches_diff="" if unread else None)))
+            token_handler=SimpleNamespace(_argus_sent=set() if unread else None))))
         return dict(created[0] if created else {"body": notices[-1], "comments": []}, note=notes[0])
 
     return run
@@ -429,7 +429,7 @@ def test_path_names_give_way_to_the_findings_in_a_comment(replay, monkeypatch):
     result, _, _ = replay(draft("会发布的已核验意见" + "y" * 16_000), draft())
     provider = result.git_provider
     provider.diff_files += [SimpleNamespace(filename=f"{i}/" + "x" * 3000, patch="") for i in range(9)]
-    result.patches_diff = ""
+    result.token_handler = SimpleNamespace(_argus_sent=set())
     sizes = []
 
     def create_review(**kw):

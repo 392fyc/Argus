@@ -293,21 +293,35 @@ _PATHS_UNAVAILABLE = object()
 
 
 def _install_diff_priority():
-    """Keep the normal diff intact. Only change PR-Agent's overflow selection."""
+    """Change what PR-Agent picks when a diff is too large, and note which files reach the model."""
     from functools import wraps
     from pr_agent.algo import pr_processing
     from argus_context import path_matches_skip
 
-    select = pr_processing.generate_full_patch
+    select, extend = pr_processing.generate_full_patch, pr_processing.pr_generate_extended_diff
     if getattr(select, "_argus_priority", False):
         return
+
+    def note(token_handler, names, patches):
+        # The text of the whole diff cannot tell: a name or a line of code can look like another file's patch.
+        token_handler._argus_sent = None if len(names) != len(patches) else {
+            name for name, patch in zip(names, patches)
+            if re.search(r"^__(new|old) hunk__$", patch.replace(name.strip(), "", 1), re.M)}
+
+    @wraps(extend)
+    def extended(pr_languages, token_handler, *args, **kwargs):
+        result = extend(pr_languages, token_handler, *args, **kwargs)
+        note(token_handler, [f.filename for lang in pr_languages for f in lang["files"] if f.patch], result[0])
+        return result
 
     @wraps(select)
     def prioritized(convert_hunks_to_line_numbers, file_dict, max_tokens_model,
                     remaining_files_list_prev, token_handler):
         def choose(files):
-            return select(convert_hunks_to_line_numbers, files, max_tokens_model,
-                          remaining_files_list_prev, token_handler)
+            result = select(convert_hunks_to_line_numbers, files, max_tokens_model,
+                            remaining_files_list_prev, token_handler)
+            note(token_handler, result[3], result[1])
+            return result
 
         original = choose(file_dict)
         patterns = getattr(token_handler, "_argus_skip_paths", ())
@@ -323,6 +337,7 @@ def _install_diff_priority():
 
     prioritized._argus_priority = True
     pr_processing.generate_full_patch = prioritized
+    pr_processing.pr_generate_extended_diff = extended
 
 
 def _runtime_engine_info():
@@ -364,13 +379,13 @@ def _path_items(paths, limit=MAX_LISTED_PATHS) -> list:
 def build_review_body_additions(findings: list, inline_count: int,
                                 diff_files=None, extra_filenames=None,
                                 dual_section=None, second_model=None, show_models=True,
-                                prompt_diff=None, list_paths=True) -> str:
+                                sent=None, list_paths=True) -> str:
     """Build CodeRabbit-style additions to prepend/append to review body.
 
     Adds: actionable comments count, aggregated AI prompt, review info.
 
     extra_filenames: provider paths, including files excluded before review.
-    prompt_diff: PR-Agent's numbered diff for the final prediction.
+    sent: names of the files whose patches the model received; None when unknown.
     list_paths: False gives the numbers of paths without their names.
 
     dual_section / second_model: the dual-review comparison block and the
@@ -435,27 +450,8 @@ def build_review_body_additions(findings: list, inline_count: int,
         parts.append("This list does not establish model coverage. Patches may be shortened or omitted.")
         parts.append("")
         parts.extend(items)
-        if isinstance(prompt_diff, str):
-            # PR-Agent may emit a filename alone, with no hunk/no code.
-            lines = set()
-            header = None
-            for line in prompt_diff.splitlines():
-                if line.startswith("## File"):
-                    header = line
-                elif header and line in ("__new hunk__", "__old hunk__"):
-                    lines.add(header)
-            # PR-Agent strips names in headers, so distinct paths can collide.
-            from collections import Counter
-            counts = Counter(n.strip() for n in file_list)
-            # A line break in one name can imitate the header of any other file.
-            broken = any(len(n.splitlines()) != 1 for n in file_list)
-            ambiguous = [n for n in file_list if broken or counts[n.strip()] > 1]
-            if ambiguous:
-                items = _path_items(ambiguous, limit)
-                parts.append(f"Ambiguous patch names, coverage unknown (showing {len(items)} of {len(ambiguous)}):")
-                parts.extend(items)
-            unknown = set(ambiguous)
-            missing = [n for n in file_list if n not in unknown and f"## File: '{n.strip()}'" not in lines]
+        if sent is not None:
+            missing = [n for n in file_list if n not in sent]
             if missing:
                 parts.append("")
                 items = _path_items(missing, limit)
@@ -2363,7 +2359,7 @@ def apply_patch():
                 build_review_body_additions, findings, len(inline_comments), diff_files,
                 extra_filenames=footer_extra,
                 dual_section=dual_section, second_model=second_model, show_models=not cross,
-                prompt_diff=getattr(self, "patches_diff", None))
+                sent=getattr(getattr(self, "token_handler", None), "_argus_sent", None))
             body_additions = additions()
 
             def fit(body):

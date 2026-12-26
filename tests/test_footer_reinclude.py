@@ -81,7 +81,7 @@ def test_known_paths_are_not_review_coverage():
     assert "* `f30.py`" not in body
     body = psf.build_review_body_additions(
         [], 0, diff, extra_filenames=[".config", "f0.py"],
-        prompt_diff="## File: 'f0.py'\n__new hunk__\n1 +new\n## File 'f1.py' was deleted")
+        sent={"f0.py"})
     assert "30 of 43 known" in body
     assert "42 known paths without patch content in the model input" in body
     assert "* `f1.py`" in body.split("without patch content in the model input")[-1]
