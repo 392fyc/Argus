@@ -317,10 +317,10 @@ def _patch_mention_handler():
                                      repo=_repo, original=comment_body[:60],
                                      rewritten=rewritten[:60], method=method)
 
-                # Neither a command nor a question that will be refused gets a paid reply judgment.
+                # Neither a command nor a request that will be refused gets a paid reply judgment.
                 if (body["comment"].get("in_reply_to_id")
                         and isinstance(comment_body, str) and not only_command(comment_body)
-                        and not (method == "freeform-ask-fallback" and check_request(rewritten))):
+                        and not (method and check_request(rewritten))):
                     import asyncio
                     await asyncio.to_thread(_handle_reply_to_argus, original_body, sender)
 

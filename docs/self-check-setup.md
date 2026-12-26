@@ -170,8 +170,9 @@ exit code of `codex exec`.
 
 **Window:** a run looks back at least `SELF_CHECK_DAYS` days (default 3), and to the
 date of the last successful run if that is further back. A longer interval or a missed
-run therefore leaves no gap. The very first run, or one after the state file was lost,
-has no such date and looks back `SELF_CHECK_DAYS` days.
+run therefore leaves no gap. Without such a date (first run, lost or damaged state
+file), every run looks back only `SELF_CHECK_DAYS` days until one succeeds. In that
+time, errors whose report could not be filed can drop out of the window.
 
 **Progression example** (all quiet runs):
 

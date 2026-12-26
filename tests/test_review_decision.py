@@ -42,8 +42,11 @@ def test_findings_without_an_inline_comment_are_not_reported_as_no_issues():
     for it in (1, 2):
         event, reason = decide([MINOR], iteration=it)
         assert event == "COMMENT"
-        assert "1 suggestion(s) not posted inline" in reason
+        assert "1 finding(s) not posted inline" in reason
         assert "No issues" not in reason and "inline threads" not in reason
+        reason = decide([MINOR, MINOR, MINOR], iteration=it, inline_count=1)[1]
+        assert "2 finding(s) not posted inline" in reason and "3" not in reason
+    assert "not posted inline" not in decide([MINOR], iteration=2, no_new_code=True)[1]
 
 
 def test_normalize_findings_accepts_only_recognized_shapes():
@@ -63,7 +66,7 @@ def test_normalize_findings_accepts_only_recognized_shapes():
 
 
 def test_clean_first_pass_comments_without_approving():
-    event, reason = decide([], has_inline_comments=False)
+    event, reason = decide([], inline_count=0)
     assert event == "COMMENT"
     assert "Initial review" in reason and "no findings" in reason
 
@@ -90,21 +93,21 @@ def test_first_pass_with_unresolved_threads_only_suggests():
 
 
 def test_first_pass_keeps_dict_findings_when_mixed_with_strings():
-    event, reason = decide([MAJOR, "x"], has_inline_comments=True)
+    event, reason = decide([MAJOR, "x"], inline_count=1)
     assert event == "COMMENT"
     assert "1 critical/major" in reason
 
 
 def test_first_pass_with_minor_inline_findings_comments():
-    assert decide([MINOR], has_inline_comments=True)[0] == "COMMENT"
+    assert decide([MINOR], inline_count=1)[0] == "COMMENT"
 
 
 def test_first_pass_with_minor_findings_not_posted_inline_still_comments():
-    assert decide([MINOR], has_inline_comments=False)[0] == "COMMENT"
+    assert decide([MINOR], inline_count=0)[0] == "COMMENT"
 
 
 def test_major_finding_never_requests_changes():
-    event, reason = decide([MAJOR], has_inline_comments=True)
+    event, reason = decide([MAJOR], inline_count=1)
     assert event == "COMMENT"
     assert "advice only" in reason and "does not block the merge" in reason
     assert "changes requested" not in reason.lower()
@@ -117,11 +120,11 @@ def test_unresolved_threads_never_request_changes():
 
 
 def test_later_pass_with_new_inline_comments_defers_approval():
-    assert decide([MINOR], iteration=2, has_inline_comments=True)[0] == "COMMENT"
+    assert decide([MINOR], iteration=2, inline_count=1)[0] == "COMMENT"
 
 
 def test_later_pass_without_new_code_only_comments_when_threads_resolved():
-    event, reason = decide([MINOR], iteration=2, no_new_code=True, has_inline_comments=False)
+    event, reason = decide([MINOR], iteration=2, no_new_code=True, inline_count=0)
     assert event == "COMMENT"
     assert "no new code" in reason
 
@@ -255,8 +258,8 @@ def test_withheld_reason_truncates_long_security_text():
 
 def test_security_reason_takes_precedence_and_is_added_to_comment_paths():
     assert psf._withheld_reason(False, False, "x").startswith("security concern")
-    assert "security concern" in decide([MINOR], has_inline_comments=True, security_concern="x")[1]
-    assert "security concern" in decide([MINOR], iteration=2, has_inline_comments=True,
+    assert "security concern" in decide([MINOR], inline_count=1, security_concern="x")[1]
+    assert "security concern" in decide([MINOR], iteration=2, inline_count=1,
                                         security_concern="x")[1]
 
 
@@ -267,7 +270,7 @@ def test_event_is_comment_for_every_input_combination():
             findings_options, ([], [{"path": "a.py"}]), (1, 2, psf.MAX_ITERATIONS),
             (False, True), (False, True), (False, True), (False, True), (None, "leak")):
         event, reason = psf._decide_review_event(
-            findings, unresolved, iteration, has_inline_comments=inline, no_new_code=no_new,
+            findings, unresolved, iteration, inline_count=inline, no_new_code=no_new,
             escalated_threads=[{"path": "b.py"}], thread_state_trusted=trusted,
             findings_valid=valid, security_concern=sec)
         assert event == "COMMENT"

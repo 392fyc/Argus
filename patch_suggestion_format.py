@@ -1482,7 +1482,7 @@ def _fetch_argus_threads(provider, pr_number):
                 "resolved_by_human": bool(t.get("isResolved") and resolver
                                           and not _is_bot_author(resolver, _BOT_LOGIN)),
                 "replied": any(c.get("author") and not _is_bot_author(c["author"]["login"], _BOT_LOGIN)
-                               for c in comments),
+                               and not only_command(c.get("body")) for c in comments),
                 "judged": any(tag in b for b in bot_bodies for tag in _JUDGMENT_TAGS),
                 "first_bot_body": bot_bodies[0],
             })
@@ -1630,7 +1630,7 @@ def _withheld_reason(thread_state_trusted, findings_valid, security_concern):
 
 
 def _decide_review_event(findings, unresolved_threads, iteration,
-                         has_inline_comments=False,
+                         inline_count=0,
                          no_new_code=False,
                          escalated_threads=None,
                          thread_state_trusted=False,
@@ -1641,7 +1641,7 @@ def _decide_review_event(findings, unresolved_threads, iteration,
     advice and never requests changes or approves (Argus #49). The reason is the
     text shown in the review footer; it says what Argus suggests and why.
 
-    has_inline_comments: True if this review will post new inline comments.
+    inline_count: how many inline comments this review will post.
     no_new_code: True if HEAD == last review commit (no new push); new findings
     are then noise and are not described as needing action.
     escalated_threads: threads that hit MAX_REPLY_ROUNDS; already flagged for
@@ -1666,9 +1666,11 @@ def _decide_review_event(findings, unresolved_threads, iteration,
     note = _withheld_reason(thread_state_trusted, findings_valid, security_concern)
     advice = "This review is advice only (仅供参考) and does not block the merge."
     # No usable line, a line outside the diff, or a small finding on a documentation PR.
-    listed = f"{len(findings)} suggestion(s) not posted inline; the prompt for AI agents lists them."
+    unplaced = 0 if no_new_code else len(findings) - inline_count
 
     def advise(text):
+        if unplaced > 0:
+            text += f" Also: {unplaced} finding(s) not posted inline; the prompt for AI agents lists them."
         if not findings_valid and _INCOMPLETE not in text:
             text += f" Also: {_INCOMPLETE}"
         return ADVISORY_EVENT, text
@@ -1699,15 +1701,15 @@ def _decide_review_event(findings, unresolved_threads, iteration,
 
     # First review.
     if iteration <= 1:
-        if not findings and not has_inline_comments:
+        if not findings and not inline_count:
             if inputs_ok:
                 return advise(
                         f"✅ Initial review — no findings. "
                         f"Iteration {iteration}/{MAX_ITERATIONS}.")
             return advise(f"Initial review — {note}")
         extra = f" Also: {note}" if security_concern else ""
-        if not has_inline_comments:
-            return advise(f"Initial review — {listed} None is a blocker.{extra}")
+        if not inline_count:
+            return advise(f"Initial review — no inline comments.{extra}")
         return advise(
                 "Initial review — suggestions posted as inline threads; "
                 f"none is a blocker.{extra}")
@@ -1719,17 +1721,16 @@ def _decide_review_event(findings, unresolved_threads, iteration,
                 f"Iteration {iteration}/{MAX_ITERATIONS}.")
 
     # New inline suggestions in a later review.
-    if has_inline_comments:
-        minor_count = len(findings) - len(critical_major)
+    if inline_count:
         return advise(
-                f"💬 {minor_count} new suggestion(s) posted. "
+                f"💬 {inline_count} new suggestion(s) posted. "
                 f"Iteration {iteration}/{MAX_ITERATIONS}."
                 + (f" Also: {note}" if security_concern else ""))
 
     if not inputs_ok:
         return advise(f"{note} Iteration {iteration}/{MAX_ITERATIONS}.")
     if findings:
-        return advise(f"💬 {listed} Iteration {iteration}/{MAX_ITERATIONS}.")
+        return advise(f"💬 No new inline comments. Iteration {iteration}/{MAX_ITERATIONS}.")
     return advise(
             f"✅ No issues found, all threads resolved. "
             f"Iteration {iteration}/{MAX_ITERATIONS}.")
@@ -2114,9 +2115,11 @@ def apply_patch():
                 except Exception as e:
                     print(f"[Argus] Could not dismiss old change requests: {e}")
             if pr_number:
-                # It can call the model, so it runs off the event loop.
+                # It can call the model to judge replies, so it runs off the event loop,
+                # and those calls do not count as the review having succeeded or failed.
+                from argus_budget import outside_command
                 resolved = await asyncio.to_thread(
-                    auto_resolve_outdated_threads, self.git_provider, pr_number, BOT_LOGIN)
+                    outside_command, auto_resolve_outdated_threads, self.git_provider, pr_number, BOT_LOGIN)
                 if resolved:
                     print(f"[Argus] Pre-review: auto-resolved {resolved} outdated thread(s)")
 
@@ -2296,7 +2299,7 @@ def apply_patch():
             # Decide the review text; the event is always COMMENT (advice only)
             event, reason = _decide_review_event(
                 findings, unresolved_threads, iteration,
-                has_inline_comments=bool(inline_comments),
+                inline_count=len(inline_comments),
                 no_new_code=no_new_code,
                 escalated_threads=escalated_threads,
                 thread_state_trusted=thread_state_trusted,
@@ -2347,9 +2350,10 @@ def apply_patch():
             if cross:
                 review_body = body_additions
             else:
-                if not findings_valid:
+                if not findings_valid and not findings:
                     # PR-Agent writes this for an empty list, which proves nothing here.
-                    review_body = review_body.replace("No major issues detected", _INCOMPLETE.capitalize())
+                    review_body = review_body.replace("<strong>No major issues detected</strong>",
+                                                      f"<strong>{_INCOMPLETE.capitalize()}</strong>")
                 review_body = body_additions + "\n\n" + review_body
 
             # Append decision footer

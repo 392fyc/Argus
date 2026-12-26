@@ -384,6 +384,7 @@ def test_other_failures_get_no_settings_hint(hint_settings):
     ("This case is handled in the caller.", True),
     ("/api/v1/github_webhooks is protected by the guard.", True),
     ("Fixed in abc1234.\n@argus-review review", True),
+    ("Fixed in abc1234.\n@argus-review review --config.model=x", False),   # judged before the next review
 ])
 def test_reply_routing(monkeypatch, body, judge):
     import ast

@@ -79,12 +79,13 @@ MAX_INTERVAL=7
 # Set ARGUS_SECRETS_FILE to reuse the existing Argus secrets (no new credentials).
 # Defaults to <repo-dir>/.secrets.toml so on-NAS runs work without extra config.
 _SECRETS="${ARGUS_SECRETS_FILE:-${REPO_DIR}/.secrets.toml}"
+# A key that is not in the file stays empty. Running Python directly needs no OpenAI key.
 if [ -f "$_SECRETS" ]; then
   if [ -z "${OPENAI_API_KEY:-}" ]; then
-    OPENAI_API_KEY=$(grep -A5 '^\[openai\]' "$_SECRETS" | grep '^key' | sed 's/.*=[[:space:]]*"\(.*\)".*/\1/')
+    OPENAI_API_KEY=$(grep -A5 '^\[openai\]' "$_SECRETS" | grep '^key' | sed 's/.*=[[:space:]]*"\(.*\)".*/\1/' || true)
   fi
   if [ -z "${GH_TOKEN:-}" ]; then
-    GH_TOKEN=$(grep '^user_token' "$_SECRETS" | sed 's/.*=[[:space:]]*"\(.*\)".*/\1/')
+    GH_TOKEN=$(grep '^user_token' "$_SECRETS" | sed 's/.*=[[:space:]]*"\(.*\)".*/\1/' || true)
   fi
 fi
 

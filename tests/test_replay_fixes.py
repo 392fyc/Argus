@@ -98,7 +98,7 @@ def test_a_requested_review_with_findings_on_an_unchanged_head_does_not_say_no_n
     import patch_suggestion_format as psf
     major = {"issue_header": "Major: x", "issue_content": "y", "relevant_file": "a.py"}
     effective = psf.should_drop_for_no_new_code(True, False)      # unchanged head, a person asked
-    event, reason = psf._decide_review_event([major], [], 2, has_inline_comments=True,
+    event, reason = psf._decide_review_event([major], [], 2, inline_count=1,
                                              no_new_code=effective, thread_state_trusted=True,
                                              findings_valid=True)
     assert "no new code" not in reason

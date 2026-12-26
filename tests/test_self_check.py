@@ -369,7 +369,7 @@ def run_scheduler(tmp_path, state, elapsed=4, **extra):
     """
     env = dict(os.environ, NOW=str(100000 + elapsed * 86400 + 90),
                ARGUS_REPO_DIR=".", ARGUS_STATE_FILE="state", EVENTS_HOST_PATH="events",
-               ARGUS_SECRETS_FILE="missing", DOCKER_CMD="false",
+               ARGUS_SECRETS_FILE="secrets", DOCKER_CMD="false",
                SKIP_DOCKER_WRAPPER="1", USE_DIRECT_PYTHON="1", SELF_CHECK_DAYS="3", **extra)
     bash = shutil.which("bash")
     if not bash or (os.name == "nt" and "system32" in bash.lower()):
@@ -393,6 +393,13 @@ def test_scheduler_covers_time_since_last_run(tmp_path, elapsed):
 def test_a_damaged_schedule_state_does_not_stop_the_check(tmp_path, state):
     assert "probe argus_self_check.py --days 3 " in run_scheduler(tmp_path, state)
     assert json.loads((tmp_path / "state").read_text())["last_run"]
+
+
+def test_direct_mode_runs_without_an_openai_key(tmp_path, monkeypatch):
+    for key in ("OPENAI_API_KEY", "GH_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    (tmp_path / "secrets").write_text("[github]\napp_id = 1\n")
+    assert "probe argus_self_check.py" in run_scheduler(tmp_path, STATE)
 
 
 def test_a_dry_run_leaves_the_schedule_alone(tmp_path):

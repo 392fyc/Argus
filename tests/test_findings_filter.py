@@ -286,6 +286,9 @@ def test_fetch_argus_threads_classifies_resolved_replied_and_judged(monkeypatch)
             {"author": bot, "body": "❓ Follow-up — please explain"}]}},
         {"isResolved": False, "path": "d.py", "comments": {"nodes": [
             {"author": human, "body": "a human-started thread"}]}},
+        {"isResolved": True, "resolvedBy": bot, "path": "g.py", "comments": {"nodes": [
+            {"author": bot, "body": "finding G"}, {"author": human, "body": "/review"},
+            {"author": human, "body": "@argus-review review"}]}},
     ]
     monkeypatch.setattr(psf, "_get_github_token", lambda provider: "t")
     monkeypatch.setattr(requests, "post", lambda *a, **k: _Resp(
@@ -297,7 +300,8 @@ def test_fetch_argus_threads_classifies_resolved_replied_and_judged(monkeypatch)
         ("e.py", True, False, False, False),   # closed by Argus itself
         ("f.py", True, False, False, False),   # resolver unknown: not treated as a person
         ("b.py", False, False, True, False),
-        ("c.py", False, False, False, True)]
+        ("c.py", False, False, False, True),
+        ("g.py", True, False, False, False)]   # commands answer nothing
 
 
 def test_fetch_argus_threads_returns_none_on_any_failure(monkeypatch):

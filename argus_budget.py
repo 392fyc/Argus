@@ -719,6 +719,15 @@ def note_command_failed(error):
         state["succeeded"] = 0
 
 
+def outside_command(func, *args):
+    """Run a side task whose model results say nothing about the running command."""
+    token = _run_state.set(None)
+    try:
+        return func(*args)
+    finally:
+        _run_state.reset(token)
+
+
 def _note_outcome(error):
     state = _run_state.get()
     if state is None:

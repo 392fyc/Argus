@@ -256,7 +256,7 @@ def test_gpt_budget_adapter_caps_cross_call_and_charges_cancellation():
     assert charges[0][1]["output_tokens"] == 8192
 
 
-def install_patches(monkeypatch, upstream_run):
+def install_patches(monkeypatch, upstream_run, scan=lambda: 0):
     """Apply Argus's patches around a replaced PR-Agent run; returns (scan threads, notices)."""
     from pr_agent.config_loader import get_settings
     from pr_agent.git_providers.github_provider import GithubProvider
@@ -278,7 +278,7 @@ def install_patches(monkeypatch, upstream_run):
     monkeypatch.setitem(get_settings().config, "publish_output", True)
     monkeypatch.setattr(GithubProvider, "publish_comment", lambda _, body, **kw: notices.append(body))
     monkeypatch.setattr(formatting, "auto_resolve_outdated_threads",
-                        lambda *a: scans.append(threading.get_ident()) or 0)
+                        lambda *a: scans.append(threading.get_ident()) or scan() or 0)
     monkeypatch.setattr(formatting, "_dismiss_stale_change_requests", lambda *a: 0)
     monkeypatch.setattr(formatting, "_get_github_token", lambda *_: None)
     monkeypatch.setattr(formatting.emitter, "emit", lambda *a, **k: None)
@@ -286,28 +286,62 @@ def install_patches(monkeypatch, upstream_run):
     return scans, notices
 
 
-@pytest.mark.parametrize(("incomplete", "said", "not_said"), [
-    (True, "findings may be missing", "No major issues detected"),
-    (False, "No major issues detected", "findings may be missing"),
-])
-def test_an_incomplete_answer_is_not_published_as_no_major_issues(monkeypatch, incomplete, said, not_said):
+@pytest.fixture
+def publish(monkeypatch):
+    """Run one ordinary (single-model) review and return what goes to GitHub."""
     pytest.importorskip("pr_agent")
     from pr_agent.tools.pr_reviewer import PRReviewer
 
-    async def upstream_run(self):
-        self.git_provider._argus_review_body = "PR Reviewer Guide\n\nNo major issues detected"
+    def run(issues=(), guide="", incomplete=False, upstream=lambda: None, scan=lambda: 0):
+        async def upstream_run(self):
+            upstream()
+            self.git_provider._argus_review_body = "PR Reviewer Guide\n\n" + guide
 
-    install_patches(monkeypatch, upstream_run)
-    created = []
-    provider = SimpleNamespace(
-        last_commit_id=SimpleNamespace(sha=HEAD), pr_num=1, repo="example/repo",
-        diff_files=[SimpleNamespace(filename=FILE, patch=PATCH)],
-        pr=SimpleNamespace(create_review=lambda **kw: created.append(kw)))
-    asyncio.run(PRReviewer.run(SimpleNamespace(
-        git_provider=provider, _argus_incomplete=incomplete,
-        prediction="review:\n  key_issues_to_review: []\n  security_concerns: No\n")))
-    body = created[0]["body"]
-    assert said in body and not_said not in body
+        install_patches(monkeypatch, upstream_run, scan)
+        created = []
+        provider = SimpleNamespace(
+            last_commit_id=SimpleNamespace(sha=HEAD), pr_num=1, repo="example/repo",
+            diff_files=[SimpleNamespace(filename=FILE, patch=PATCH)],
+            pr=SimpleNamespace(create_review=lambda **kw: created.append(kw)))
+        prediction = {"review": {"key_issues_to_review": list(issues), "security_concerns": "No"}}
+        asyncio.run(PRReviewer.run(SimpleNamespace(
+            git_provider=provider, _argus_incomplete=incomplete, prediction=yaml.safe_dump(prediction))))
+        return created[0]
+
+    return run
+
+
+def test_an_incomplete_answer_is_not_published_as_no_major_issues(publish):
+    empty = "<strong>No major issues detected</strong>"     # what PR-Agent writes for an empty list
+    assert empty in publish(guide=empty)["body"]
+    body = publish(guide=empty, incomplete=True)["body"]
+    assert "No major issues" not in body and "findings may be missing" in body
+    # A finding that quotes the sentence keeps its words.
+    quote = f"Do not print {empty} after a cut answer."
+    issue = {"relevant_file": FILE, "issue_header": "Possible Bug", "issue_content": quote}
+    assert publish([issue], guide=quote, incomplete=True)["body"].count(quote) == 2
+
+
+def test_findings_that_cannot_be_placed_are_counted_apart(publish):
+    placed = {"relevant_file": FILE, "issue_header": "Test coverage", "issue_content": "first",
+              "start_line": 158, "end_line": 158}
+    review = publish([placed, dict(placed, issue_content="second", start_line=None, end_line=None)])
+    assert len(review["comments"]) == 1
+    assert "1 finding(s) not posted inline" in review["body"]
+    assert "not posted inline" not in publish([placed])["body"]
+
+
+def test_a_reply_judged_before_the_review_does_not_count_for_it(publish):
+    # Otherwise a failed review gets no notice, and a judge that timed out stops the review.
+    import argus_budget
+    state, seen = {"error": None, "succeeded": 0, "timed_out": False}, []
+    token = argus_budget._run_state.set(state)
+    try:
+        publish(scan=lambda: argus_budget._note_outcome(None),
+                upstream=lambda: seen.append(dict(argus_budget._run_state.get())))
+    finally:
+        argus_budget._run_state.reset(token)
+    assert seen == [{"error": None, "succeeded": 0, "timed_out": False}]
 
 
 @pytest.mark.parametrize(("stale", "captured", "refused"),
