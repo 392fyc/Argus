@@ -13,11 +13,13 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import pytest  # noqa: E402
+
 import patch_suggestion_format as psf  # noqa: E402
 
 
-MINOR = {"issue_header": "Naming", "issue_content": "nit"}
-MAJOR = {"issue_header": "Possible bug", "issue_content": "breaks X"}
+MINOR = {"relevant_file": "a.py", "issue_header": "Naming", "issue_content": "nit"}
+MAJOR = {"relevant_file": "a.py", "issue_header": "Possible bug", "issue_content": "breaks X"}
 
 
 def decide(findings, unresolved=None, iteration=1, trusted=True, valid=True, **kw):
@@ -44,6 +46,10 @@ def test_normalize_findings_accepts_only_recognized_shapes():
     assert psf._normalize_findings(psf._MISSING) == ([], False)
     assert psf._normalize_findings("Something looks off") == ([], False)
     assert psf._normalize_findings([MAJOR, "x"]) == ([MAJOR], False)
+    # A finding needs a file and a text; anything less is an incomplete answer.
+    for partial in ({}, {"relevant_file": "a.py"}, {"issue_content": "breaks X"},
+                    {"relevant_file": " ", "issue_content": "breaks X"}):
+        assert psf._normalize_findings([MAJOR, partial]) == ([MAJOR], False)
     assert psf._normalize_findings({"a": 1}) == ([], False)
 
 
@@ -257,6 +263,8 @@ def test_event_is_comment_for_every_input_combination():
             findings_valid=valid, security_concern=sec)
         assert event == "COMMENT"
         assert isinstance(reason, str) and reason
+        # Whatever else the report says, it admits that findings may be missing.
+        assert reason.count("findings may be missing") == (0 if valid else 1)
 
 
 def test_advisory_event_clamps_any_requested_event():
@@ -274,41 +282,71 @@ def test_no_code_path_names_a_blocking_event():
     assert "APPROVE" not in code
 
 
-def test_auto_resolution_requires_changed_lines_and_bot_ownership(monkeypatch):
+BOT = "argus-review[bot]"
+
+
+def scan(monkeypatch, *threads, toplevel=()):
+    """Run the scan before a review on (id, outdated, [(author, body), ...]) threads.
+
+    Returns the IDs it closed, the replies it had judged and the addresses it read.
+    """
     from types import SimpleNamespace as NS
     import requests
 
     def response(value):
         return NS(status_code=200, json=lambda: value)
 
-    # U+2028 and the form feed are text inside line 2, not line breaks.
-    files = [{"filename": "app.py", "patch": "@@ -2,3 +2,3 @@\n be\u2028 fo\f re\n-old\n+new\n after"},
-             {"filename": "unknown.py"}]
-    def get(url, **kwargs):
-        if url.endswith("/reviews"):
-            return response([])
-        if url.endswith("/commits"):
-            return response([{"sha": "old"}, {"sha": "new"}])
-        return response({"files": files})
-
-    def thread(name, line, authors, outdated=False):
-        nodes = [{"author": {"login": a}, "body": ""} for a in authors]
-        return {"id": name, "path": "app.py", "line": line, "isResolved": False,
-                "comments": {"nodes": nodes, "totalCount": len(nodes)}, "isOutdated": outdated}
-
-    bot = "argus-review[bot]"
-    nodes = [thread("neighbor", 2, [bot]), thread("edited", 3, [bot]),
-             thread("human", 4, ["owner", bot], True), thread("old", 5, [bot], True)]
-    pr = {"reviewThreads": {"nodes": nodes}}
-    result = response({"data": {"repository": {"pullRequest": pr}}})
-    monkeypatch.setattr(requests, "get", get)
-    monkeypatch.setattr(requests, "post", lambda *a, **k: result)
+    nodes = [{"id": name, "path": "app.py", "line": 3, "isResolved": False, "isOutdated": outdated,
+              "comments": {"totalCount": len(comments), "nodes": [
+                  {"databaseId": i, "author": {"login": author}, "body": body}
+                  for i, (author, body) in enumerate(comments, 1)]}}
+             for name, outdated, comments in threads]
+    data = {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes}}}}}
+    closed, judged, read = [], [], []
+    monkeypatch.setattr(requests, "post", lambda *a, **k: response(data))
+    monkeypatch.setattr(requests, "get", lambda url, **k: read.append(url) or response(
+        [{"user": {"login": "owner"}, "body": body} for body in toplevel]))
     monkeypatch.setattr(psf, "_get_github_token", lambda _: "stub")
-    resolved = []
-    monkeypatch.setattr(psf, "_resolve_thread", lambda _, key: resolved.append(key) or True)
+    monkeypatch.setattr(psf, "_resolve_thread", lambda _, key: closed.append(key) or True)
+    monkeypatch.setattr(psf, "_reply_to_thread", lambda *a: True)
+    monkeypatch.setattr(psf, "_judge_reply_with_llm",
+                        lambda _, reply: judged.append(reply) or ("REJECT", "why?"))
     psf.auto_resolve_outdated_threads(NS(repo="org/repo"), 1)
-    assert resolved == ["edited", "old"]
-    assert psf._get_changed_files_lines({}, "org/repo", 1) == {("app.py", 3)}
+    return closed, judged, read
+
+
+def test_only_outdated_threads_of_argus_are_closed_without_a_reply(monkeypatch):
+    closed, judged, read = scan(
+        monkeypatch, ("open", False, [(BOT, "")]), ("old", True, [(BOT, "")]),
+        ("human", True, [("owner", ""), (BOT, "")]))
+    assert closed == ["old"] and judged == []
+    # GitHub's own mark decides, so no commit or diff is read to guess at a fix.
+    assert all("/issues/1/comments" in url for url in read)
+
+
+@pytest.mark.parametrize("replies,expected", [
+    (["/review"], []),
+    (["@argus-review review"], []),
+    (["The caller checks this."], ["The caller checks this."]),
+    (["The caller checks this.", "/review"], ["The caller checks this."]),
+    (["Fixed in abc1234.\n@argus-review review"], ["Fixed in abc1234.\n@argus-review review"]),
+])
+def test_the_scan_judges_answers_and_skips_commands(monkeypatch, replies, expected):
+    comments = [(BOT, "finding")] + [("owner", r) for r in replies]
+    assert scan(monkeypatch, ("t", False, comments))[1] == expected
+
+
+def test_a_command_after_a_judged_reply_does_not_start_a_second_judgment(monkeypatch):
+    comments = [(BOT, "finding"), ("owner", "The caller checks this."),
+                (BOT, "❓ Follow-up — where?"), ("owner", "/review")]
+    assert scan(monkeypatch, ("t", False, comments))[1] == []
+
+
+def test_a_question_to_argus_is_no_top_level_rebuttal(monkeypatch):
+    finding = [(BOT, "**Division by zero when the ratio list is empty**")]
+    text = "in app.py the empty ratio list: division by zero cannot happen"
+    for body, expected in ((f"/ask {text}?", []), (text, [text])):
+        assert scan(monkeypatch, ("t", False, finding), toplevel=[body])[1] == expected
 
 
 def test_reply_to_a_bot_in_a_human_thread_is_not_judged(monkeypatch):

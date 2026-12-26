@@ -147,7 +147,7 @@ def test_context_gets_a_token_budget_from_max_model_tokens(patched, monkeypatch)
     ((135000, 126000, 30), ("gen/**",), ["src/a.py", "src/b.py"]),
     ((135000, 126000, 30), (), ["gen/v.py", "src/b.py"]),
     ((135000, 126000, 30), ("**",), ["gen/v.py", "src/b.py"]),
-    ((12000, 130000, 120000), ("gen/**",), ["src/a.py"]),
+    ((12000, 130000, 120000), ("gen/**",), ["gen/v.py", "src/a.py"]),
 ])
 def test_review_budget_priority(patched, monkeypatch, sizes, patterns, expected):
     import asyncio

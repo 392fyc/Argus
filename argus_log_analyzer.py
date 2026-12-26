@@ -246,8 +246,8 @@ def analyze(
                 f"{len(unresolved_accepts)} threads accepted but not resolved"
             ),
             evidence=[
-                f"{len(last_accept)} ACCEPT verdicts, "
-                f"{len(last_resolved)} THREAD_RESOLVED events.",
+                f"{len(last_accept)} threads have an ACCEPT verdict, "
+                f"{len(last_resolved)} threads have a THREAD_RESOLVED event.",
                 f"{len(unresolved_accepts)} threads have ACCEPT more recent "
                 "than their last THREAD_RESOLVED (or were never resolved).",
             ],

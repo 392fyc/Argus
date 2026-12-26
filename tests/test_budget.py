@@ -1124,6 +1124,18 @@ def test_pending_charge_stays_in_its_period(ledger, clock, monkeypatch):
     assert ledger.snapshot()[0] == 0
 
 
+def test_midnight_between_two_clock_reads_keeps_old_charges_out(ledger, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "_write", lambda _: (_ for _ in ()).throw(OSError("busy")))
+        ledger.record_cost(12)
+        ledger.mark_exhausted()
+    reads = iter([at(2026, 12, 14, 23, 59, 59)])
+    ledger._clock = lambda: next(reads, at(2026, 12, 15))
+    ledger.record_cost(0.5)
+    assert ledger.snapshot()[0] == 0.5
+    assert ledger.is_exhausted() is False
+
+
 def test_charge_after_clock_step_back(ledger, clock):
     ledger.record_cost(9)
     clock.now = at(2026, 11, 1)
@@ -1169,6 +1181,35 @@ def test_uncommitted_future_period_does_not_reopen_quota(ledger, clock, action, 
     assert read_ledger(ledger)["spent_usd"] == 11
 
 
+def test_a_ledger_failure_during_a_run_is_not_called_a_used_up_budget(ledger, monkeypatch, posted):
+    async def loses_the_ledger(self, pr_url, request, notify=None):
+        monkeypatch.setattr(ledger, "_write", lambda _: (_ for _ in ()).throw(OSError("busy")))
+        ledger.record_cost(1)
+        return True
+
+    agent_cls = type("PRAgent", (FakeAgent,), {"_handle_request": loses_the_ledger})
+    monkeypatch.setattr(ab, "_load_runtime", lambda: (SimpleNamespace(acompletion=_noop), agent_cls))
+    ab.apply_patch(lambda: ledger)
+    run(agent_cls()._handle_request("https://github.com/a/b/pull/9", "/review"))
+    assert len(posted) == 1 and "账本" in posted[0][3] and "额度已用完" not in posted[0][3]
+
+
+def test_a_ledger_failure_leaves_the_used_up_notice_for_later(ledger, monkeypatch, posted):
+    _, agent_cls, _ = wire(ledger, monkeypatch)
+    ledger.record_cost(10)
+
+    def fail():
+        raise ab.BudgetExhausted("budget ledger X is not usable: busy", next_reset=ledger.next_reset())
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "check", fail)
+        for _ in range(2):
+            run(agent_cls()._handle_request("https://github.com/a/b/pull/9", "/review"))
+    for _ in range(2):
+        run(agent_cls()._handle_request("https://github.com/a/b/pull/9", "/review"))
+    assert ["额度已用完" in body for *_, body in posted] == [False, True]
+
+
 @pytest.mark.parametrize("fault", ["unusable", "not usable"])
 def test_public_notice_never_echoes_a_ledger_failure(ledger, fault):
     detail = f"budget ledger PRIVATE_PATH is {fault}: PRIVATE_DETAIL"
@@ -1184,7 +1225,6 @@ def test_ledger_error_does_not_claim_an_ask_was_rerouted(ledger, posted, monkeyp
     def fail():
         raise ab.BudgetExhausted("budget ledger PRIVATE is unusable", next_reset=ledger.next_reset())
     monkeypatch.setattr(ledger, "check", fail)
-    monkeypatch.setattr(ledger, "claim_notice", lambda: 1)
     assert run(agent_cls()._handle_request("https://github.com/a/b/pull/1", "/ask why")) is False
     assert len(posted) == 1
     body = posted[0][3]

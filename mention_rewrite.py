@@ -16,14 +16,26 @@ fired and the PR stalled in a nit-loop (Argus #23 / Mercury PR #253).
 import re
 
 # Matches @argus-review or @argus-review[bot], plus any trailing whitespace.
-BOT_MENTION_RE = re.compile(r'(?<![A-Za-z0-9_.+-])@argus-review(?![A-Za-z0-9_-])(?:\[bot\])?\s*', re.IGNORECASE)
+BOT_MENTION_RE = re.compile(
+    r'(?<![A-Za-z0-9_.+-])@argus-review(?![A-Za-z0-9_-]|\.[A-Za-z0-9])(?:\[bot\])?\s*', re.IGNORECASE)
 
 # A line beginning with '>' is a Markdown quote — a mention there is not a trigger.
 QUOTE_PREFIX_RE = re.compile(r'^\s*>')
 
 PR_AGENT_COMMANDS = {
     "review", "describe", "improve", "ask", "help",
-    "update_changelog", "similar_issue", "add_docs", "test",
+    "update_changelog", "similar_issue", "add_docs",
+}
+
+# A mention followed by one of these verbs, up to the end of its line.
+_COMMAND_MENTION_RE = re.compile(
+    BOT_MENTION_RE.pattern + r"/*(?:" + "|".join(sorted(PR_AGENT_COMMANDS)) + r")(?!\S)[^\n]*", re.IGNORECASE)
+
+# Every command PR-Agent 0.38.0 runs from a comment (command2class in pr_agent/agent/pr_agent.py).
+_SLASH_COMMANDS = {
+    "add_docs", "answer", "ask", "ask_line", "ask_question", "auto_review", "config", "describe",
+    "describe_pr", "generate_labels", "help", "improve", "improve_code", "review", "review_pr",
+    "settings", "similar_issue", "update_changelog",
 }
 
 
@@ -41,6 +53,25 @@ def should_rewrite_mention(body: str) -> bool:
         if BOT_MENTION_RE.search(line) and not QUOTE_PREFIX_RE.match(line):
             return True
     return False
+
+
+def only_command(body) -> bool:
+    """True if a comment gives a command and says nothing else, so it answers no finding.
+
+    A question without a verb ("@argus-review the caller checks this") and a fix
+    summary that ends with "@argus-review review" also carry an answer: False.
+    """
+    if not isinstance(body, str):
+        return False
+    text = body.strip()
+    if should_rewrite_mention(body):
+        if rewrite_mention(body)[1] == "explicit-trailing-verb":
+            own = _COMMAND_MENTION_RE.sub("", body).split("\n")
+            return all(not line.strip() or QUOTE_PREFIX_RE.match(line) for line in own)
+        text = BOT_MENTION_RE.sub("", body).strip()
+    if text.startswith("> ![image]") and "/ask" in text:
+        return True  # PR-Agent's form for a question about an image
+    return text.startswith("/") and text.split()[0].lstrip("/").lower() in _SLASH_COMMANDS
 
 
 def _line_containing(body: str, pos: int) -> str:

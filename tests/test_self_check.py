@@ -345,8 +345,8 @@ def test_failed_filing_never_reports_success(monkeypatch, outcomes):
     assert exited.value.code == 1
 
 
-@pytest.mark.parametrize("elapsed", [4, 7, 11])
-def test_scheduler_covers_time_since_last_run(tmp_path, elapsed):
+def run_scheduler(tmp_path, state, elapsed=4, **extra):
+    """Run the real script ``elapsed`` days after 2026-01-01, with a stand-in for the analysis."""
     import os
     import shutil
     import subprocess
@@ -355,7 +355,7 @@ def test_scheduler_covers_time_since_last_run(tmp_path, elapsed):
     root = Path(__file__).resolve().parents[1]
     script = root / "scripts/run_self_check.sh"
     (tmp_path / "events").write_text("{}", encoding="utf8")
-    (tmp_path / "state").write_text('{"interval_days": 4, "last_run": "2026-01-01"}')
+    (tmp_path / "state").write_text(state)
     command = """
     date() {
       case "$1" in
@@ -370,14 +370,35 @@ def test_scheduler_covers_time_since_last_run(tmp_path, elapsed):
     env = dict(os.environ, NOW=str(100000 + elapsed * 86400 + 90),
                ARGUS_REPO_DIR=".", ARGUS_STATE_FILE="state", EVENTS_HOST_PATH="events",
                ARGUS_SECRETS_FILE="missing", DOCKER_CMD="false",
-               SKIP_DOCKER_WRAPPER="1", USE_DIRECT_PYTHON="1", SELF_CHECK_DAYS="3")
+               SKIP_DOCKER_WRAPPER="1", USE_DIRECT_PYTHON="1", SELF_CHECK_DAYS="3", **extra)
     bash = shutil.which("bash")
     if not bash or (os.name == "nt" and "system32" in bash.lower()):
         pytest.skip("requires Bash on PATH (Git Bash on Windows)")
     result = subprocess.run([bash, "-c", command, "test", script.as_posix()],
                             cwd=tmp_path, capture_output=True, encoding="utf-8", env=env, timeout=15)
     assert result.returncode == 0, (result.stderr, result.stdout)
-    assert f"probe argus_self_check.py --days {elapsed + 1} " in result.stdout
+    return result.stdout
+
+
+STATE = '{"interval_days": 4, "last_run": "2026-01-01"}'
+
+
+@pytest.mark.parametrize("elapsed", [4, 7, 11])
+def test_scheduler_covers_time_since_last_run(tmp_path, elapsed):
+    out = run_scheduler(tmp_path, STATE, elapsed)
+    assert f"probe argus_self_check.py --days {elapsed + 1} " in out
+
+
+@pytest.mark.parametrize("state", ["", '{"interval_days": 4,'])
+def test_a_damaged_schedule_state_does_not_stop_the_check(tmp_path, state):
+    assert "probe argus_self_check.py --days 3 " in run_scheduler(tmp_path, state)
+    assert json.loads((tmp_path / "state").read_text())["last_run"]
+
+
+def test_a_dry_run_leaves_the_schedule_alone(tmp_path):
+    out = run_scheduler(tmp_path, STATE, SELF_CHECK_DRY_RUN="1")
+    assert "--dry-run" in out
+    assert (tmp_path / "state").read_text() == STATE
 
 
 @pytest.mark.parametrize("distinct_pr", [True, False])

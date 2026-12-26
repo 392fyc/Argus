@@ -582,6 +582,11 @@ class BudgetLedger:
             try:
                 with self._locked():
                     state, _ = self._current()
+                    now_start, _ = period_bounds(self._clock(), self.config)
+                    if self._pending.period_start < state.period_start <= now_start:
+                        # The reset passed since the first clock read. Older amounts
+                        # belong to the previous period, only this call to the new one.
+                        self._pending = LedgerState(state.period_start, max(float(usd), 0.0), exhausted)
                     # Keep the effective period even if the write fails.
                     self._pending.period_start = state.period_start
                     self._flush(state)
@@ -642,10 +647,11 @@ class BudgetLedger:
 
     def _claim_in_memory(self, key):
         """Fallback when the ledger cannot hold the notice state: once per process."""
-        if key in self._notified_mem:
-            return 0
-        self._notified_mem.add(key)
-        return 1
+        with self._thread_lock:
+            if key in self._notified_mem:
+                return 0
+            self._notified_mem.add(key)
+            return 1
 
     def snapshot(self):
         """(spent_usd or None, period_start or None) for messages; never raises."""
@@ -821,6 +827,11 @@ def parse_pr_url(pr_url):
     return (m.group(1), m.group(2), int(m.group(3))) if m else None
 
 
+def _is_ledger_failure(reason):
+    """True when model calls stop because the ledger cannot be used, not because the budget is spent."""
+    return bool(reason) and reason.startswith("budget ledger ")
+
+
 def exhausted_comment(spent_usd, config: BudgetConfig, next_reset, reason="",
                       review_continues=False):
     # Posted on public pull requests: the amounts stay in the host's log and ledger (Argus #65).
@@ -835,7 +846,7 @@ def exhausted_comment(spent_usd, config: BudgetConfig, next_reset, reason="",
             + (continues if review_continues else
                "Argus 不审查此 PR 或其他 PR，本期内也不会再发这条提示。")
         )
-    if reason and reason.startswith("budget ledger "):
+    if _is_ledger_failure(reason):
         return ("⚠️ **Argus 账本暂不可用，请维护者检查主机日志。**"
                 + (" GPT 线路暂停，仅 review 可以转由 Claude 审查，其他命令不能转交。" if review_continues else " 审查暂时停止。"))
     return (
@@ -883,8 +894,11 @@ def notify_once(ledger: BudgetLedger, pr_url, reason=""):
     may be tried again by a later request, a limited number of times per period
     (MAX_NOTICE_ATTEMPTS, spaced NOTICE_RETRY_SECONDS apart). The event is
     written on the first attempt only. Returns True when this call posted it.
+    A ledger that cannot be used gets its own notice, once per process, and
+    leaves the notice of the period for a budget that is really used up.
     """
-    attempt = ledger.claim_notice()
+    ledger_failed = _is_ledger_failure(reason)
+    attempt = ledger._claim_in_memory("failure") if ledger_failed else ledger.claim_notice()
     if not attempt:
         return False
     spent, start = ledger.snapshot()
@@ -897,11 +911,12 @@ def notify_once(ledger: BudgetLedger, pr_url, reason=""):
                      spent_usd=spent, monthly_usd=ledger.config.monthly_usd,
                      period_start=start.isoformat() if start else None,
                      next_reset=next_reset.isoformat(), reason=reason)
-        print(f"[Argus Budget] budget used up ({reason or 'cap reached'}; spent {spent}, "
+        print(f"[Argus Budget] model calls stopped ({reason or 'cap reached'}; spent {spent}, "
               f"cap {ledger.config.monthly_usd}); "
               f"next reset {next_reset.isoformat()}")
     if not parsed:
-        ledger.confirm_notification()  # no PR to comment on: nothing more to try
+        if not ledger_failed:
+            ledger.confirm_notification()  # no PR to comment on: nothing more to try
         return True
     try:
         _poster(parsed[0], parsed[1], parsed[2],
@@ -912,7 +927,8 @@ def notify_once(ledger: BudgetLedger, pr_url, reason=""):
         emitter.emit(EventType.ERROR, pr_number=number, repo=owner_repo,
                      message=f"budget notice not posted (attempt {attempt}): {e}")
         return False
-    ledger.confirm_notification()
+    if not ledger_failed:
+        ledger.confirm_notification()
     return True
 
 
@@ -1191,10 +1207,14 @@ def apply_patch(ledger_getter=None):
         # failure during this run is only visible afterwards. The notices make
         # blocking GitHub calls, so they run in a worker thread and do not stall
         # other commands on the event loop (Argus #56).
-        if ledger.is_exhausted():
-            await asyncio.to_thread(notify_once, ledger, pr_url, "budget used up during this run")
-        elif state["error"] is not None and state["succeeded"] == 0:
-            await asyncio.to_thread(notify_model_failure, pr_url, request, state["error"], started_at)
+        try:
+            ledger.check()
+        except BudgetExhausted as e:
+            reason = e.reason if _is_ledger_failure(e.reason) else "budget used up during this run"
+            await asyncio.to_thread(notify_once, ledger, pr_url, reason)
+        else:
+            if state["error"] is not None and state["succeeded"] == 0:
+                await asyncio.to_thread(notify_model_failure, pr_url, request, state["error"], started_at)
         return result
 
     setattr(guarded_handle, _PATCH_MARKER, True)

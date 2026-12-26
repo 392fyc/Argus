@@ -1,11 +1,10 @@
-"""Unit tests for the config-dotfile footer re-include in
-build_review_body_additions (Line A / Mercury #476).
+"""Unit tests for the '📒 Changed paths' footer of build_review_body_additions
+(Mercury #476).
 
-pr-agent's is_valid_file() drops config dotfiles like .gitignore (their
-split('.')[-1] token is in bad_extensions.default), so they never reach
-diff_files and are omitted from the '📒 Changed paths' footer. The new
-extra_filenames param re-includes an allowlist of such dotfiles in the footer
-for DISPLAY ONLY (content is never sent to the model).
+PR-Agent filters some files out before it builds the diff, for example lock
+files, so diff_files alone does not name every changed path. extra_filenames
+carries GitHub's complete list. The footer shows each path once, up to a display
+limit, and says nothing about whether the model read the file.
 
 build_review_body_additions is a pure formatter (no network), so these run
 without pr_agent / GitHub access.

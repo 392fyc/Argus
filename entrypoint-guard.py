@@ -14,7 +14,7 @@ import json
 import os
 
 from argus_events import emitter, EventType
-from mention_rewrite import should_rewrite_mention, rewrite_mention
+from mention_rewrite import only_command, should_rewrite_mention, rewrite_mention
 
 _raw = os.environ.get("ARGUS_ALLOWED_USERS", "").strip()
 ALLOWED_USERS: set = set()
@@ -317,11 +317,9 @@ def _patch_mention_handler():
                                      repo=_repo, original=comment_body[:60],
                                      rewritten=rewritten[:60], method=method)
 
-                # Explicit commands go through argument validation without a paid reply judgment.
+                # Neither a command nor a question that will be refused gets a paid reply judgment.
                 if (body["comment"].get("in_reply_to_id")
-                        and isinstance(comment_body, str)
-                        and not comment_body.lstrip().startswith("/")
-                        and method not in ("explicit-trailing-verb", "slash-passthrough")
+                        and isinstance(comment_body, str) and not only_command(comment_body)
                         and not (method == "freeform-ask-fallback" and check_request(rewritten))):
                     import asyncio
                     await asyncio.to_thread(_handle_reply_to_argus, original_body, sender)

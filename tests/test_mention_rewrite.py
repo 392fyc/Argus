@@ -18,7 +18,9 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from mention_rewrite import should_rewrite_mention, rewrite_mention  # noqa: E402
+import pytest  # noqa: E402
+
+from mention_rewrite import only_command, should_rewrite_mention, rewrite_mention  # noqa: E402
 
 
 # ── should_rewrite_mention ────────────────────────────────────────
@@ -174,6 +176,28 @@ def test_freeform_multiword_question_preserved():
 
 
 def test_other_handles_and_email_addresses_are_not_triggers():
-    for text in ("@argus-reviewer review", "@argus-review-team hello", "name@argus-review.example"):
+    for text in ("@argus-reviewer review", "@argus-review-team hello", "name@argus-review.example",
+                 "ops!@argus-review.example"):
         assert not should_rewrite_mention(text)
-    assert should_rewrite_mention("Thanks, @Argus-Review[bot] review")
+    for text in ("Thanks, @Argus-Review[bot] review", "One more look please, @argus-review."):
+        assert should_rewrite_mention(text)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("/review", True),
+    ("/ask why is this unsafe?", True),
+    ("@argus-review review -i", True),
+    ("@argus-review\nreview", True),
+    ("@argus-review /config", True),
+    ("> the finding, quoted\n\n@argus-review review", True),
+    ("> ![image](https://example.com/a.png)\n/ask what does this show?", True),
+    ("/api/v1/github_webhooks is protected by the guard.", False),
+    ("@argus-review /api/v1/github_webhooks is protected by the guard.", False),
+    ("@argus-review the caller checks this.", False),
+    ("@argus-review test coverage for this came with abc1234.", False),
+    ("Fixed in abc1234.\n@argus-review review", False),
+    ("This case is handled in the caller.", False),
+    (None, False),
+])
+def test_only_command_leaves_every_answer_in_words(body, expected):
+    assert only_command(body) is expected

@@ -53,7 +53,7 @@ STATUS_TEXT = {
     "ok": "完成",
     "disabled": "未启用",
     "no_key": "未配置 API 密钥",
-    "budget": "额度已用完或未设上限",
+    "budget": "额度已用完、未设上限或账本不可用",
     "quota": "服务商报告额度用完",
     "timeout": "超时",
     "refusal": "模型拒绝回答",

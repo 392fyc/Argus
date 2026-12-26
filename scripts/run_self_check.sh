@@ -107,14 +107,14 @@ if [ ! -f "$EVENTS_HOST" ]; then
 fi
 
 # ── Read adaptive scheduling state ───────────────────────────────────────────
-# Pure-shell JSON parsing (no python3 required on NAS host).
+# Pure-shell JSON parsing (no python3 required on NAS host). A missing field keeps the default.
 CURRENT_INTERVAL=$MIN_INTERVAL
 LAST_RUN=""
 if [ -f "$STATE_FILE" ]; then
-  _iv=$(grep -o '"interval_days"[[:space:]]*:[[:space:]]*[0-9]*' "$STATE_FILE" 2>/dev/null | grep -o '[0-9]*$')
+  _iv=$(grep -o '"interval_days"[[:space:]]*:[[:space:]]*[0-9]*' "$STATE_FILE" 2>/dev/null | grep -o '[0-9]*$' || true)
   [ -n "$_iv" ] && CURRENT_INTERVAL="$_iv"
   LAST_RUN=$(grep -o '"last_run"[[:space:]]*:[[:space:]]*"[^"]*"' "$STATE_FILE" 2>/dev/null \
-             | sed 's/.*"\([0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\)".*/\1/')
+             | sed 's/.*"\([0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\)".*/\1/' || true)
 fi
 
 # ── Interval gate ─────────────────────────────────────────────────────────────
@@ -179,6 +179,10 @@ else
 fi
 
 # ── Update adaptive schedule state ───────────────────────────────────────────
+if [ "$DRY_RUN" = "1" ]; then
+  echo "[self-check] Dry run: nothing filed, schedule unchanged."
+  exit $DOCKER_EXIT
+fi
 if [ $DOCKER_EXIT -eq 0 ]; then
   # Quiet run: no issues filed — gradually widen interval
   NEW_INTERVAL=$(( CURRENT_INTERVAL + 1 ))
@@ -198,7 +202,9 @@ fi
 # Ensure state directory exists
 mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || true
 
-printf '{"interval_days": %d, "last_run": "%s"}\n' "$NEW_INTERVAL" "$TODAY" > "$STATE_FILE"
+# Replace the file in one step, so an interrupted write cannot leave half a state.
+printf '{"interval_days": %d, "last_run": "%s"}\n' "$NEW_INTERVAL" "$TODAY" > "$STATE_FILE.tmp"
+mv -f "$STATE_FILE.tmp" "$STATE_FILE"
 echo "[self-check] State saved: interval=${NEW_INTERVAL} days, last_run=${TODAY}"
 
 echo "[self-check] Completed at $(date -u +%Y-%m-%dT%H:%M:%SZ)"

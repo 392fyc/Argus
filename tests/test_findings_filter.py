@@ -160,7 +160,7 @@ def test_finding_for_open_thread_is_dropped_as_open_repeat():
 
 
 def test_thread_closed_by_argus_itself_does_not_suppress_the_finding():
-    # Argus resolves threads when lines change or go outdated; that does not
+    # Argus closes the threads that GitHub marks as outdated; that does not
     # mean the problem was fixed, so the finding must be allowed through.
     original = finding()
     kept, dropped = psf.filter_findings(

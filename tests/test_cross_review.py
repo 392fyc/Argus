@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -294,13 +295,17 @@ def test_publication_uses_one_source_free_review_and_rechecks_head(replay, monke
     monkeypatch.setattr(PRReviewer, "run", upstream_run)
     monkeypatch.setitem(get_settings().config, "publish_output", True)
     monkeypatch.setattr(GithubProvider, "publish_comment", lambda _, body, **kw: notices.append(body))
-    monkeypatch.setattr(formatting, "auto_resolve_outdated_threads", lambda *a: 0)
+    scans = []
+    monkeypatch.setattr(formatting, "auto_resolve_outdated_threads",
+                        lambda *a: scans.append(threading.get_ident()) or 0)
     monkeypatch.setattr(formatting, "_dismiss_stale_change_requests", lambda *a: 0)
     monkeypatch.setattr(formatting, "_get_github_token", lambda *_: None)
     monkeypatch.setattr(formatting.emitter, "emit", lambda *a, **k: None)
     formatting.apply_patch()
 
     asyncio.run(PRReviewer.run(result))
+    # The scan may call the model, so it must not hold up the event loop.
+    assert len(scans) == 1 and threading.get_ident() not in scans
     if stale:
         assert not created and len(notices) == 1
         assert "提交已更新" in notices[0]

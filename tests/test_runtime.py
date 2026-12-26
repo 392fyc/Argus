@@ -382,12 +382,14 @@ def test_other_failures_get_no_settings_hint(hint_settings):
     ("@argus-review explain --config.model=x", False),
     ("@argus-review explain", True),
     ("This case is handled in the caller.", True),
+    ("/api/v1/github_webhooks is protected by the guard.", True),
+    ("Fixed in abc1234.\n@argus-review review", True),
 ])
 def test_reply_routing(monkeypatch, body, judge):
     import ast
     import threading
     from unittest.mock import Mock
-    from mention_rewrite import should_rewrite_mention, rewrite_mention
+    from mention_rewrite import only_command, should_rewrite_mention, rewrite_mention
 
     calls, dispatched = [], []
     async def original(payload, *_):
@@ -399,7 +401,7 @@ def test_reply_routing(monkeypatch, body, judge):
     tree = ast.parse((REPO_ROOT / "entrypoint-guard.py").read_text(encoding="utf8"))
     tree.body = [node for node in tree.body if getattr(node, "name", "") == "_patch_mention_handler"]
     namespace = dict(should_rewrite_mention=should_rewrite_mention, rewrite_mention=rewrite_mention,
-                     emitter=Mock(), EventType=Mock(),
+                     only_command=only_command, emitter=Mock(), EventType=Mock(),
                      _handle_reply_to_argus=lambda *_: calls.append(threading.get_ident()))
     exec(compile(tree, "entrypoint-guard.py", "exec"), namespace)
     namespace["_patch_mention_handler"]()
