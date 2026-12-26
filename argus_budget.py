@@ -420,7 +420,7 @@ class BudgetLedger:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._thread_lock = threading.RLock()
         self._degraded = None      # reason string while the ledger cannot be written
-        self._last_period = None  # last known disk period, used only when recording
+        self._last_period = None  # last known disk period
         self._pending = None  # period, unrecorded spend and provider stop in this worker
         self._notified_mem = set()  # periods already announced by this process
 
@@ -528,7 +528,9 @@ class BudgetLedger:
         return cap is None or state.exhausted or state.spent_usd >= cap
 
     def next_reset(self):
-        return period_bounds(self._clock(), self.config)[1]
+        """The end of the period in effect: the stored one when the clock is behind it."""
+        now = self._clock()
+        return period_bounds(max(now, self._last_period or now), self.config)[1]
 
     # -- public operations -------------------------------------------
 
@@ -575,27 +577,26 @@ class BudgetLedger:
         self._pending = self._degraded = None
 
     def _record(self, usd=0.0, exhausted=False):
+        usd, state = max(float(usd), 0.0), None
         with self._thread_lock:
-            start, _ = period_bounds(self._clock(), self.config)
-            start = max(start, self._last_period or start)
-            if self._pending is None or self._pending.period_start < start:
-                self._pending = self._fresh_state(start)
-            self._pending.spent_usd += max(float(usd), 0.0)
-            self._pending.exhausted |= exhausted
             try:
                 with self._locked():
                     state, _ = self._current()
-                    now_start, _ = period_bounds(self._clock(), self.config)
-                    if self._pending.period_start < state.period_start <= now_start:
-                        # The reset passed since the first clock read. Older amounts
-                        # belong to the previous period, only this call to the new one.
-                        self._pending = LedgerState(state.period_start, max(float(usd), 0.0), exhausted)
-                    # Keep the effective period even if the write fails.
-                    self._pending.period_start = state.period_start
+                    state.spent_usd += usd
+                    state.exhausted |= exhausted
                     self._flush(state)
                     return state.spent_usd
             except (_LedgerCorrupt, OSError, TimeoutError) as e:
                 print(f"[Argus Budget] ledger update pending: {e}")
+                if state:
+                    start = state.period_start  # only the write failed
+                else:
+                    start, _ = period_bounds(self._clock(), self.config)
+                    start = max(start, self._last_period or start)
+                if self._pending is None or self._pending.period_start < start:
+                    self._pending = self._fresh_state(start)
+                self._pending.spent_usd += usd
+                self._pending.exhausted |= exhausted
                 return None
 
     def record_cost(self, usd):

@@ -198,8 +198,13 @@ def test_other_handles_and_email_addresses_are_not_triggers():
     ("Fixed in abc1234.\n@argus-review review", False),
     ("/review\r\n\r\nFixed in abc1234.", False),
     ("@argus-review /config\nFixed in abc1234.", False),
-    ("/review -i\n\n> the finding, quoted", True),
+    ("/review -i\n--config.ai_timeout=600\n\n> the finding, quoted", True),
+    ("/review\n- Fixed in abc1234.", False),   # a list item is no option
     ("/ask why is this unsafe?\nThe caller checks it.", True),   # all of it is the question
+    ("@argus-review ask why is this unsafe?\nThe caller checks it.", True),
+    ("Fixed in abc1234.\n@argus-review ask is that enough?\nThe caller checks it.", False),
+    ("@argus-review review\nFixed in abc1234.", False),
+    ("@argus-review review\n--config.ai_timeout=600", True),
     ("This case is handled in the caller.", False),
     (None, False),
 ])

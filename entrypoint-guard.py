@@ -14,7 +14,8 @@ import json
 import os
 
 from argus_events import emitter, EventType
-from mention_rewrite import only_command, rewrite_mention, should_rewrite_mention, slash_command
+from mention_rewrite import (command_alone, only_command, rewrite_mention,
+                             should_rewrite_mention, slash_command)
 
 _raw = os.environ.get("ARGUS_ALLOWED_USERS", "").strip()
 ALLOWED_USERS: set = set()
@@ -317,9 +318,12 @@ def _patch_mention_handler():
                                      repo=_repo, original=comment_body[:60],
                                      rewritten=rewritten[:60], method=method)
 
-                # Neither a command nor a request that will be refused gets a paid reply judgment.
                 request = rewritten if method else comment_body
                 runs = slash_command(request)
+                if runs:
+                    request = command_alone(request)
+                    body = {**body, "comment": {**body["comment"], "body": request}}
+                # Neither a command nor a request that will be refused gets a paid reply judgment.
                 if (body["comment"].get("in_reply_to_id")
                         and isinstance(comment_body, str) and not only_command(comment_body)
                         and not (runs and check_request(request))):

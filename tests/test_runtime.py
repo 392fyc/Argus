@@ -376,21 +376,26 @@ def test_other_failures_get_no_settings_hint(hint_settings):
     assert "--config" not in body
 
 
-@pytest.mark.parametrize("body,judge,runs", [
-    ("@argus-review review --config.model=x", False, True),   # PR-Agent gets it, and Argus refuses it there
-    ("/review", False, True),
-    ("@argus-review explain --config.model=x", False, True),
-    ("@argus-review explain", True, True),
-    ("This case is handled in the caller.", True, False),
-    ("/api/v1/github_webhooks is protected by the guard.", True, False),
-    ("@argus-review /api/v1/github_webhooks is protected by the guard.", True, False),
-    ("/health is protected when --auth=on is set.", True, False),
-    ("Fixed in abc1234.\n@argus-review review", True, True),
-    ("Fixed in abc1234.\n@argus-review review --config.model=x", False, True),   # judged before the next review
-    ("/review\n\nFixed in abc1234.", True, True),
-    ("/review --config.model=x\n\nFixed in abc1234.", False, True),
+# sent: the request PR-Agent gets. It refuses --config.model=x there, and the answer is judged before the next review.
+@pytest.mark.parametrize("body,judge,sent", [
+    ("@argus-review review --config.model=x", False, "/review --config.model=x"),
+    ("/review", False, "/review"),
+    ("/review\n--config.ai_timeout=600", False, "/review\n--config.ai_timeout=600"),
+    ("@argus-review explain --config.model=x", False, "/ask explain --config.model=x"),
+    ("@argus-review explain", True, "/ask explain"),
+    ("/ask why?\nThe caller checks it.", False, "/ask why?\nThe caller checks it."),
+    ("@argus-review ask why?\nThe caller checks it.", False, "/ask why?\nThe caller checks it."),
+    ("@argus-review review\n--config.ai_timeout=600\nFixed in abc1234.", True, "/review\n--config.ai_timeout=600"),
+    ("This case is handled in the caller.", True, None),
+    ("/api/v1/github_webhooks is protected by the guard.", True, None),
+    ("@argus-review /api/v1/github_webhooks is protected by the guard.", True, None),
+    ("/health is protected when --auth=on is set.", True, None),
+    ("Fixed in abc1234.\n@argus-review review", True, "/review"),
+    ("Fixed in abc1234.\n@argus-review review --config.model=x", False, "/review --config.model=x"),
+    ("/review\r\n\r\nThe /ask command now refuses --auth=on.", True, "/review"),
+    ("/review --config.model=x\n\nFixed in abc1234.", False, "/review --config.model=x"),
 ])
-def test_reply_routing(monkeypatch, body, judge, runs):
+def test_reply_routing(monkeypatch, body, judge, sent):
     import ast
     import threading
     from unittest.mock import Mock
@@ -412,7 +417,6 @@ def test_reply_routing(monkeypatch, body, judge, runs):
     payload = {"comment": {"in_reply_to_id": 7, "body": body}}
     asyncio.run(ga.handle_comments_on_pr(payload, "comment", "alice", 1, "created", {}, None))
     # A reply without a request ends here, even when it starts with a path.
-    request = mr.rewrite_mention(body)[0] if mr.should_rewrite_mention(body) else body
-    assert dispatched == ([request] if runs else [])
+    assert dispatched == ([sent] if sent else [])
     assert len(calls) == int(judge)
     assert threading.get_ident() not in calls

@@ -2,6 +2,7 @@
 writes, concurrency, damaged files), pricing, quota errors, the one-time notice."""
 
 import asyncio
+import contextlib
 import json
 import math
 import pathlib
@@ -1124,16 +1125,29 @@ def test_pending_charge_stays_in_its_period(ledger, clock, monkeypatch):
     assert ledger.snapshot()[0] == 0
 
 
-def test_midnight_between_two_clock_reads_keeps_old_charges_out(ledger, monkeypatch):
+@pytest.mark.parametrize("stored", [True, False])
+@pytest.mark.parametrize("before,locked,spent", [
+    (at(2026, 12, 14, 23, 59, 59), at(2026, 12, 15), 0.5),    # the reset passes: older amounts stay out
+    (at(2026, 12, 15), at(2026, 12, 14, 23, 59, 59), 12.5),   # the clock steps back: the period stays used up
+])
+def test_the_clock_under_the_lock_decides_the_period(ledger, clock, monkeypatch, stored, before, locked, spent):
     with monkeypatch.context() as patch:
-        patch.setattr(ledger, "_write", lambda _: (_ for _ in ()).throw(OSError("busy")))
+        if not stored:
+            patch.setattr(ledger, "_write", lambda _: (_ for _ in ()).throw(OSError("busy")))
         ledger.record_cost(12)
         ledger.mark_exhausted()
-    reads = iter([at(2026, 12, 14, 23, 59, 59)])
-    ledger._clock = lambda: next(reads, at(2026, 12, 15))
+    clock.now, file_lock = before, ab._file_lock
+
+    @contextlib.contextmanager
+    def lock_after_a_wait(path):
+        with file_lock(path):
+            clock.now = locked
+            yield
+
+    monkeypatch.setattr(ab, "_file_lock", lock_after_a_wait)
     ledger.record_cost(0.5)
-    assert ledger.snapshot()[0] == 0.5
-    assert ledger.is_exhausted() is False
+    assert ledger.snapshot()[0] == spent
+    assert ledger.is_exhausted() == (spent > 10)
 
 
 def test_charge_after_clock_step_back(ledger, clock):
@@ -1183,6 +1197,7 @@ def test_new_period_amount_survives_a_failed_write_and_a_step_back(ledger, clock
     for now in (clock.now, at(2026, 12, 20)):   # the cap holds while the clock is behind, and afterwards
         clock.now = now
         assert ledger.is_exhausted() == (op == "exhausted" or spent >= 10)
+        assert ledger.next_reset() == at(2027, 1, 15)
     assert ledger.snapshot() == (spent, at(2026, 12, 15))
 
 
