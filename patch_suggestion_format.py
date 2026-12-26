@@ -447,7 +447,9 @@ def build_review_body_additions(findings: list, inline_count: int,
             # PR-Agent strips names in headers, so distinct paths can collide.
             from collections import Counter
             counts = Counter(n.strip() for n in file_list)
-            ambiguous = [n for n in file_list if counts[n.strip()] > 1 or len(n.splitlines()) != 1]
+            # A line break in one name can imitate the header of any other file.
+            broken = any(len(n.splitlines()) != 1 for n in file_list)
+            ambiguous = [n for n in file_list if broken or counts[n.strip()] > 1]
             if ambiguous:
                 items = _path_items(ambiguous, limit)
                 parts.append(f"Ambiguous patch names, coverage unknown (showing {len(items)} of {len(ambiguous)}):")

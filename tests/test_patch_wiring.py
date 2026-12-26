@@ -234,6 +234,13 @@ def test_header_only_and_deletion_have_no_patch_content():
     assert "no-content.py" in missing and "old.py" in missing and "valid.py" not in missing
 
 
+def test_a_line_break_in_a_name_cannot_hide_another_file():
+    name = "x\n## File: 'hidden.py'\ny.py"
+    diff = f"## File: '{name}'\n@@ -1 +1 @@\n__new hunk__\n1 +ok\n"
+    body = psf.build_review_body_additions([], 0, [name, "hidden.py"], prompt_diff=diff)
+    assert "coverage unknown (showing 2 of 2)" in body
+
+
 def test_ambiguous_or_unavailable_file_lists_are_explicit():
     diff = "## File: 'a.py'\n@@ -1 +1 @@\n__new hunk__\n1 +ok\n"
     body = psf.build_review_body_additions([], 0, ["a.py", " a.py"], prompt_diff=diff)
