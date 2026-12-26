@@ -37,6 +37,15 @@ def test_unparsed_review_output_is_not_reported_as_no_issues():
         assert "no findings" not in reason and "No issues" not in reason
 
 
+def test_findings_without_an_inline_comment_are_not_reported_as_no_issues():
+    # A finding whose line is missing or outside the diff appears only in the prompt block.
+    for it in (1, 2):
+        event, reason = decide([MINOR], iteration=it)
+        assert event == "COMMENT"
+        assert "1 suggestion(s) not posted inline" in reason
+        assert "No issues" not in reason and "inline threads" not in reason
+
+
 def test_normalize_findings_accepts_only_recognized_shapes():
     assert psf._normalize_findings([]) == ([], True)
     assert psf._normalize_findings(None) == ([], False)

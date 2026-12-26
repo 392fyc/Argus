@@ -1665,6 +1665,8 @@ def _decide_review_event(findings, unresolved_threads, iteration,
     inputs_ok = thread_state_trusted and findings_valid and not security_concern
     note = _withheld_reason(thread_state_trusted, findings_valid, security_concern)
     advice = "This review is advice only (仅供参考) and does not block the merge."
+    # No usable line, a line outside the diff, or a small finding on a documentation PR.
+    listed = f"{len(findings)} suggestion(s) not posted inline; the prompt for AI agents lists them."
 
     def advise(text):
         if not findings_valid and _INCOMPLETE not in text:
@@ -1704,6 +1706,8 @@ def _decide_review_event(findings, unresolved_threads, iteration,
                         f"Iteration {iteration}/{MAX_ITERATIONS}.")
             return advise(f"Initial review — {note}")
         extra = f" Also: {note}" if security_concern else ""
+        if not has_inline_comments:
+            return advise(f"Initial review — {listed} None is a blocker.{extra}")
         return advise(
                 "Initial review — suggestions posted as inline threads; "
                 f"none is a blocker.{extra}")
@@ -1724,6 +1728,8 @@ def _decide_review_event(findings, unresolved_threads, iteration,
 
     if not inputs_ok:
         return advise(f"{note} Iteration {iteration}/{MAX_ITERATIONS}.")
+    if findings:
+        return advise(f"💬 {listed} Iteration {iteration}/{MAX_ITERATIONS}.")
     return advise(
             f"✅ No issues found, all threads resolved. "
             f"Iteration {iteration}/{MAX_ITERATIONS}.")
@@ -2341,6 +2347,9 @@ def apply_patch():
             if cross:
                 review_body = body_additions
             else:
+                if not findings_valid:
+                    # PR-Agent writes this for an empty list, which proves nothing here.
+                    review_body = review_body.replace("No major issues detected", _INCOMPLETE.capitalize())
                 review_body = body_additions + "\n\n" + review_body
 
             # Append decision footer

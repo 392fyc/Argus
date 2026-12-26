@@ -256,9 +256,8 @@ def test_gpt_budget_adapter_caps_cross_call_and_charges_cancellation():
     assert charges[0][1]["output_tokens"] == 8192
 
 
-@pytest.mark.parametrize(("stale", "captured", "refused"),
-                         [(False, True, False), (True, True, False), (False, False, False), (False, True, True)])
-def test_publication_uses_one_source_free_review_and_rechecks_head(replay, monkeypatch, capsys, stale, captured, refused):
+def install_patches(monkeypatch, upstream_run):
+    """Apply Argus's patches around a replaced PR-Agent run; returns (scan threads, notices)."""
     from pr_agent.config_loader import get_settings
     from pr_agent.git_providers.github_provider import GithubProvider
     from pr_agent.tools.pr_code_suggestions import PRCodeSuggestions
@@ -266,8 +265,58 @@ def test_publication_uses_one_source_free_review_and_rechecks_head(replay, monke
     from pr_agent.tools.pr_reviewer import PRReviewer
     import patch_suggestion_format as formatting
 
+    for cls, names in (
+        (GithubProvider, ("auto_approve", "publish_persistent_comment", "publish_comment")),
+        (PRReviewer, ("__init__", "parse_incremental", "_prepare_pr_review", "run")),
+        (PRCodeSuggestions, ("push_inline_code_suggestions",)),
+        (PRDescription, ("run",)),
+    ):
+        for name in names:
+            monkeypatch.setattr(cls, name, getattr(cls, name))
+    scans, notices = [], []
+    monkeypatch.setattr(PRReviewer, "run", upstream_run)
+    monkeypatch.setitem(get_settings().config, "publish_output", True)
+    monkeypatch.setattr(GithubProvider, "publish_comment", lambda _, body, **kw: notices.append(body))
+    monkeypatch.setattr(formatting, "auto_resolve_outdated_threads",
+                        lambda *a: scans.append(threading.get_ident()) or 0)
+    monkeypatch.setattr(formatting, "_dismiss_stale_change_requests", lambda *a: 0)
+    monkeypatch.setattr(formatting, "_get_github_token", lambda *_: None)
+    monkeypatch.setattr(formatting.emitter, "emit", lambda *a, **k: None)
+    formatting.apply_patch()
+    return scans, notices
+
+
+@pytest.mark.parametrize(("incomplete", "said", "not_said"), [
+    (True, "findings may be missing", "No major issues detected"),
+    (False, "No major issues detected", "findings may be missing"),
+])
+def test_an_incomplete_answer_is_not_published_as_no_major_issues(monkeypatch, incomplete, said, not_said):
+    pytest.importorskip("pr_agent")
+    from pr_agent.tools.pr_reviewer import PRReviewer
+
+    async def upstream_run(self):
+        self.git_provider._argus_review_body = "PR Reviewer Guide\n\nNo major issues detected"
+
+    install_patches(monkeypatch, upstream_run)
+    created = []
+    provider = SimpleNamespace(
+        last_commit_id=SimpleNamespace(sha=HEAD), pr_num=1, repo="example/repo",
+        diff_files=[SimpleNamespace(filename=FILE, patch=PATCH)],
+        pr=SimpleNamespace(create_review=lambda **kw: created.append(kw)))
+    asyncio.run(PRReviewer.run(SimpleNamespace(
+        git_provider=provider, _argus_incomplete=incomplete,
+        prediction="review:\n  key_issues_to_review: []\n  security_concerns: No\n")))
+    body = created[0]["body"]
+    assert said in body and not_said not in body
+
+
+@pytest.mark.parametrize(("stale", "captured", "refused"),
+                         [(False, True, False), (True, True, False), (False, False, False), (False, True, True)])
+def test_publication_uses_one_source_free_review_and_rechecks_head(replay, monkeypatch, capsys, stale, captured, refused):
+    from pr_agent.tools.pr_reviewer import PRReviewer
+
     result, _, _ = replay(draft("会发布的已核验意见"), draft())
-    created, notices = [], []
+    created = []
     provider = result.git_provider
     provider.repo = "example/repo"
     provider._get_repo = lambda: SimpleNamespace(
@@ -284,25 +333,7 @@ def test_publication_uses_one_source_free_review_and_rechecks_head(replay, monke
         if captured:
             self.git_provider._argus_review_body = "PR Reviewer Guide"
 
-    for cls, names in (
-        (GithubProvider, ("auto_approve", "publish_persistent_comment", "publish_comment")),
-        (PRReviewer, ("__init__", "parse_incremental", "_prepare_pr_review", "run")),
-        (PRCodeSuggestions, ("push_inline_code_suggestions",)),
-        (PRDescription, ("run",)),
-    ):
-        for name in names:
-            monkeypatch.setattr(cls, name, getattr(cls, name))
-    monkeypatch.setattr(PRReviewer, "run", upstream_run)
-    monkeypatch.setitem(get_settings().config, "publish_output", True)
-    monkeypatch.setattr(GithubProvider, "publish_comment", lambda _, body, **kw: notices.append(body))
-    scans = []
-    monkeypatch.setattr(formatting, "auto_resolve_outdated_threads",
-                        lambda *a: scans.append(threading.get_ident()) or 0)
-    monkeypatch.setattr(formatting, "_dismiss_stale_change_requests", lambda *a: 0)
-    monkeypatch.setattr(formatting, "_get_github_token", lambda *_: None)
-    monkeypatch.setattr(formatting.emitter, "emit", lambda *a, **k: None)
-    formatting.apply_patch()
-
+    scans, notices = install_patches(monkeypatch, upstream_run)
     asyncio.run(PRReviewer.run(result))
     # The scan may call the model, so it must not hold up the event loop.
     assert len(scans) == 1 and threading.get_ident() not in scans
