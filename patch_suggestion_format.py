@@ -2297,14 +2297,17 @@ def apply_patch():
                           f"(iteration {iteration} > {_DOC_NITS_SUPPRESS_AFTER})")
 
             # Decide the review text; the event is always COMMENT (advice only)
-            event, reason = _decide_review_event(
-                findings, unresolved_threads, iteration,
-                inline_count=len(inline_comments),
-                no_new_code=no_new_code,
-                escalated_threads=escalated_threads,
-                thread_state_trusted=thread_state_trusted,
-                findings_valid=findings_valid,
-                security_concern=security_concern)
+            def decide(inline_count):
+                return _decide_review_event(
+                    findings, unresolved_threads, iteration,
+                    inline_count=inline_count,
+                    no_new_code=no_new_code,
+                    escalated_threads=escalated_threads,
+                    thread_state_trusted=thread_state_trusted,
+                    findings_valid=findings_valid,
+                    security_concern=security_concern)
+
+            event, reason = decide(len(inline_comments))
             if cross and dual["cross_state"] == "partial":
                 reason = "复核不完整，详见本次审查正文。"
             elif cross and dual["unverified"]:
@@ -2413,17 +2416,24 @@ def apply_patch():
                     print(f"[Argus Cross] Publication result could not be confirmed: {type(e).__name__}")
                     original_publish_comment(self.git_provider, "无法确认本次审查报告是否已发布。请先检查 PR 审查记录。")
                     return result
-                print(f"[Argus] Unified review failed ({e}), fallback to COMMENT")
+                # GitHub refuses the whole review when it does not accept one inline position.
+                status = getattr(e, "status", None)
+                refused = isinstance(status, int) and 400 <= status < 500
+                # The prompt for AI agents in the body lists every finding, posted inline or not.
+                without_inline = review_body.replace(
+                    f"posted: {len(inline_comments)}**", "posted: 0**", 1).replace(reason, decide(0)[1], 1)
+                print(f"[Argus] Unified review failed ({e}), trying once more"
+                      + (" without inline comments" if refused else ""))
                 try:
                     self.git_provider.pr.create_review(
                         commit=self.git_provider.last_commit_id,
-                        body=review_body,
+                        body=without_inline if refused else review_body,
                         event="COMMENT",
-                        comments=api_comments,
+                        comments=[] if refused else api_comments,
                     )
                 except Exception as e2:
                     print(f"[Argus] All posting failed ({e2})")
-                    original_publish_comment(self.git_provider, review_body)
+                    original_publish_comment(self.git_provider, without_inline)
 
             # Edit placeholder
             try:

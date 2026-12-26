@@ -292,21 +292,27 @@ def publish(monkeypatch):
     pytest.importorskip("pr_agent")
     from pr_agent.tools.pr_reviewer import PRReviewer
 
-    def run(issues=(), guide="", incomplete=False, upstream=lambda: None, scan=lambda: 0):
+    def run(issues=(), guide="", incomplete=False, upstream=lambda: None, scan=lambda: 0, failures=()):
         async def upstream_run(self):
             upstream()
             self.git_provider._argus_review_body = "PR Reviewer Guide\n\n" + guide
 
-        install_patches(monkeypatch, upstream_run, scan)
-        created = []
+        _, notices = install_patches(monkeypatch, upstream_run, scan)
+        created, statuses = [], list(failures)
+
+        def create_review(**kw):
+            if statuses:
+                raise type("GithubError", (Exception,), {"status": statuses.pop(0)})()
+            created.append(kw)
+
         provider = SimpleNamespace(
             last_commit_id=SimpleNamespace(sha=HEAD), pr_num=1, repo="example/repo",
             diff_files=[SimpleNamespace(filename=FILE, patch=PATCH)],
-            pr=SimpleNamespace(create_review=lambda **kw: created.append(kw)))
+            pr=SimpleNamespace(create_review=create_review))
         prediction = {"review": {"key_issues_to_review": list(issues), "security_concerns": "No"}}
         asyncio.run(PRReviewer.run(SimpleNamespace(
             git_provider=provider, _argus_incomplete=incomplete, prediction=yaml.safe_dump(prediction))))
-        return created[0]
+        return created[0] if created else {"body": notices[-1], "comments": []}
 
     return run
 
@@ -322,13 +328,27 @@ def test_an_incomplete_answer_is_not_published_as_no_major_issues(publish):
     assert publish([issue], guide=quote, incomplete=True)["body"].count(quote) == 2
 
 
+PLACED = {"relevant_file": FILE, "issue_header": "Test coverage", "issue_content": "first",
+          "start_line": 158, "end_line": 158}
+
+
 def test_findings_that_cannot_be_placed_are_counted_apart(publish):
-    placed = {"relevant_file": FILE, "issue_header": "Test coverage", "issue_content": "first",
-              "start_line": 158, "end_line": 158}
-    review = publish([placed, dict(placed, issue_content="second", start_line=None, end_line=None)])
+    review = publish([PLACED, dict(PLACED, issue_content="second", start_line=None, end_line=None)])
     assert len(review["comments"]) == 1
     assert "1 finding(s) not posted inline" in review["body"]
-    assert "not posted inline" not in publish([placed])["body"]
+    assert "not posted inline" not in publish([PLACED])["body"]
+
+
+@pytest.mark.parametrize(("failures", "inline"), [
+    ([422], 0),        # GitHub refused the positions: the same review goes out without them
+    ([502], 1),        # any other failure: the same request once more
+    ([502, 502], 0),   # the last resort is a plain comment
+])
+def test_a_review_without_its_inline_comments_does_not_claim_them(publish, failures, inline):
+    review = publish([PLACED], failures=failures)
+    assert len(review["comments"]) == inline
+    assert f"**Actionable comments posted: {inline}**" in review["body"]
+    assert ("1 finding(s) not posted inline" in review["body"]) == (not inline)
 
 
 def test_a_reply_judged_before_the_review_does_not_count_for_it(publish):

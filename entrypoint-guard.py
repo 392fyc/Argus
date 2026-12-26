@@ -323,6 +323,8 @@ def _patch_mention_handler():
                         and not (method and check_request(rewritten))):
                     import asyncio
                     await asyncio.to_thread(_handle_reply_to_argus, original_body, sender)
+                    if not method:
+                        return {}  # it holds no request, even if it starts with a path such as /health
 
             return await original_handle(body, event, sender, sender_id,
                                          action, log_context, agent)

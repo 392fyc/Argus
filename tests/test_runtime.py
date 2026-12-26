@@ -383,6 +383,7 @@ def test_other_failures_get_no_settings_hint(hint_settings):
     ("@argus-review explain", True),
     ("This case is handled in the caller.", True),
     ("/api/v1/github_webhooks is protected by the guard.", True),
+    ("/health is protected when --auth=on is set.", True),
     ("Fixed in abc1234.\n@argus-review review", True),
     ("Fixed in abc1234.\n@argus-review review --config.model=x", False),   # judged before the next review
 ])
@@ -408,6 +409,8 @@ def test_reply_routing(monkeypatch, body, judge):
     namespace["_patch_mention_handler"]()
     payload = {"comment": {"in_reply_to_id": 7, "body": body}}
     asyncio.run(ga.handle_comments_on_pr(payload, "comment", "alice", 1, "created", {}, None))
-    assert dispatched == [rewrite_mention(body)[0] if should_rewrite_mention(body) else body]
+    # An ordinary reply holds no request, so it ends here even when it starts with a path.
+    request = rewrite_mention(body)[0] if should_rewrite_mention(body) else body
+    assert dispatched == ([] if judge and request == body else [request])
     assert len(calls) == int(judge)
     assert threading.get_ident() not in calls
