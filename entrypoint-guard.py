@@ -14,8 +14,8 @@ import json
 import os
 
 from argus_events import emitter, EventType
-from mention_rewrite import (command_alone, only_command, rewrite_mention,
-                             should_rewrite_mention, slash_command)
+from mention_rewrite import (only_command, rewrite_mention, should_rewrite_mention,
+                             slash_command, split_answer)
 
 _raw = os.environ.get("ARGUS_ALLOWED_USERS", "").strip()
 ALLOWED_USERS: set = set()
@@ -321,7 +321,7 @@ def _patch_mention_handler():
                 if (body["comment"].get("in_reply_to_id")
                         and isinstance(comment_body, str) and not only_command(comment_body)):
                     # The reply may answer a finding. A command in it runs without that answer.
-                    request = command_alone(rewritten if method else comment_body)
+                    request, _ = split_answer(rewritten if method else comment_body)
                     runs = slash_command(request)
                     if runs:
                         body = {**body, "comment": {**body["comment"], "body": request}}

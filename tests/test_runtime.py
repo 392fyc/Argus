@@ -380,7 +380,8 @@ def test_other_failures_get_no_settings_hint(hint_settings):
 @pytest.mark.parametrize("body,judge,sent", [
     ("@argus-review review --config.model=x", False, "/review --config.model=x"),
     ("/review", False, "/review"),
-    ("/review\n\n--config.ai_timeout=600", False, "/review\n\n--config.ai_timeout=600"),
+    ('/review\n\n"--config.ai_timeout=600"', False, '/review\n\n"--config.ai_timeout=600"'),
+    ('/review\n"--config.model=x"', False, '/review\n"--config.model=x"'),
     ("@argus-review explain --config.model=x", False, "/ask explain --config.model=x"),
     ("@argus-review explain", True, "/ask explain"),
     ("/ask why?\nThe caller checks it.", False, "/ask why?\nThe caller checks it."),
@@ -391,7 +392,7 @@ def test_other_failures_get_no_settings_hint(hint_settings):
     ("Fixed in abc1234.\n@argus-review review", True, "/review"),
     ("Fixed in abc1234.\n@argus-review review --config.model=x", False, "/review --config.model=x"),
     ("/review -i\r\n\r\nThe /ask command now refuses\r\n--auth=on", True, "/review -i"),
-    ("/review\n--config.ai_timeout=600\nFixed in abc1234.", True, "/review\n--config.ai_timeout=600"),
+    ("/review\n> quoted\n--config.ai_timeout=600\nFixed in abc1234.", True, "/review\n--config.ai_timeout=600"),
     ("@argus-review review\nFixed our switch:\n```\n--auth=on\n```", True, "/review"),
     ("@argus-review help\nHow do I use /ask?", True, "/help"),
     ("/review --config.model=x\n\nFixed in abc1234.", False, "/review --config.model=x"),

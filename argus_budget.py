@@ -501,31 +501,29 @@ class BudgetLedger:
             with contextlib.suppress(OSError):
                 os.remove(tmp)
 
-    def _unwritten(self, start):
-        """What this worker still has to write, or a fresh state when the clock says that period is over."""
-        if self._pending and self._pending.period_start >= start:
-            return self._pending
-        return self._fresh_state(start)
-
     def _current(self, now=None):
         """The state in effect: the one on disk plus what this worker still has to write.
 
         Returns (state, changed): changed means it differs from what is on
         disk and should be saved. Raises _LedgerCorrupt.
         """
+        # The newest period of the clock, the ledger and the unwritten amounts is in effect
+        # (a clock that stepped backwards must not reopen a spent budget).
         start, _ = period_bounds(now or self._clock(), self.config)
-        state = self._read()
+        state, pending = self._read(), self._pending
         if state is not None:
             self._last_period = state.period_start
-        unwritten = self._unwritten(start)
-        changed = unwritten is self._pending
-        # A stored or unwritten period newer than the clock stays in effect
-        # (a clock that stepped backwards must not reopen a spent budget).
-        if state is None or state.period_start < unwritten.period_start:
+            start = max(start, state.period_start)
+        if pending is not None:
+            start = max(start, pending.period_start)
+        changed = state is None or state.period_start < start
+        if changed:
             # A new period began: spending, the used-up flag and the notice all reset.
-            state, changed = self._fresh_state(unwritten.period_start), True
-        state.spent_usd += unwritten.spent_usd
-        state.exhausted |= unwritten.exhausted
+            state = self._fresh_state(start)
+        if pending is not None and pending.period_start >= start:
+            state.spent_usd += pending.spent_usd
+            state.exhausted |= pending.exhausted
+            changed = True
         return state, changed
 
     def _is_spent(self, state):
@@ -587,8 +585,9 @@ class BudgetLedger:
             except (_LedgerCorrupt, OSError, TimeoutError) as e:
                 print(f"[Argus Budget] ledger update pending: {e}")
                 start, _ = period_bounds(now or self._clock(), self.config)
-                self._pending = self._unwritten(start)
-                self._pending.period_start = max(self._pending.period_start, self._last_period or start)
+                start = max(start, self._last_period or start)
+                if self._pending is None or self._pending.period_start < start:
+                    self._pending = self._fresh_state(start)
                 self._pending.spent_usd += usd
                 self._pending.exhausted |= exhausted
                 return None

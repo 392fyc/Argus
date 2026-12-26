@@ -1168,6 +1168,25 @@ def test_a_failed_charge_keeps_the_period_read_under_the_lock(ledger, clock, mon
     assert ledger.is_exhausted()
 
 
+@pytest.mark.parametrize("op", ["charge", "exhausted"])
+def test_an_old_amount_stays_out_of_the_period_another_process_began(ledger, clock, monkeypatch, op):
+    other = ab.BudgetLedger(path=ledger.path, config=CFG, clock=clock)
+    clock.now = before = at(2026, 12, 14, 23, 59, 59)
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "_write", lambda *_: (_ for _ in ()).throw(OSError("busy")))
+        if op == "charge":
+            ledger.record_cost(3)
+        else:
+            ledger.mark_exhausted()
+    clock.now = at(2026, 12, 15)
+    other.record_cost(1)
+    clock.now = before   # the clock steps back
+    ledger.record_cost(0.5)
+    clock.now = at(2026, 12, 15)
+    assert other.snapshot()[0] == 1.5
+    assert not other.is_exhausted()
+
+
 def test_charge_after_clock_step_back(ledger, clock):
     ledger.record_cost(9)
     clock.now = at(2026, 11, 1)

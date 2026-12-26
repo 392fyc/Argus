@@ -14,7 +14,8 @@ fired and the PR stalled in a nit-loop (Argus #23 / Mercury PR #253).
 """
 
 import re
-from itertools import takewhile
+
+from argus_runtime import request_args
 
 # Matches @argus-review or @argus-review[bot], plus any trailing whitespace.
 BOT_MENTION_RE = re.compile(
@@ -68,15 +69,26 @@ def slash_command(body) -> str:
 
 def _only_options(line: str) -> bool:
     """True for a blank line and one that holds only options such as --config.ai_timeout=600."""
-    return all(re.match(r"--?\w", word) for word in line.split())
+    args = request_args("/ " + line)  # none for a text PR-Agent cannot split
+    return all(re.match(r"--?\w", arg) for arg in args) if args else not line.strip()
 
 
-def command_alone(request: str) -> str:
-    """The command a text starts with, without the answer to a finding written below it."""
-    lines = request.strip().split("\n")
-    if slash_command(request) not in _TEXT_COMMANDS:
-        lines = lines[:1] + list(takewhile(_only_options, lines[1:]))
-    return "\n".join(lines).strip()
+def split_answer(text: str):
+    """(the command a text starts with, whether the answer to a finding follows it).
+
+    Lines of options below the command belong to it. Quotes are no answer.
+    """
+    if slash_command(text) in _TEXT_COMMANDS:
+        return text, False
+    first, *below = text.strip().split("\n")
+    command, answered = [first], False
+    for line in below:
+        if not QUOTE_PREFIX_RE.match(line):
+            answered = not _only_options(line)
+            if answered:
+                break
+            command.append(line)
+    return "\n".join(command).strip(), answered
 
 
 def _only_quotes(text: str) -> bool:
@@ -98,7 +110,7 @@ def only_command(body) -> bool:
         text = BOT_MENTION_RE.sub("", body).strip()
     if text.startswith("> ![image]") and "/ask" in text:
         return True  # PR-Agent's form for a question about an image
-    return slash_command(text) != "" and _only_quotes(text[len(command_alone(text)):])
+    return slash_command(text) != "" and not split_answer(text)[1]
 
 
 def _line_containing(body: str, pos: int) -> str:
