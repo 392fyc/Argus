@@ -209,6 +209,8 @@ def test_other_handles_and_email_addresses_are_not_triggers():
     ("/review --config.model=\"a\nb\"\n-i", True),    # and so does an open quote
     ("/review\n--config.model=\"a\nb\"\nFixed in abc1234.", False),
     ("/review\n> says \"the caller\nIt says \"the guard\" now.", False),   # but not one in a quoted line
+    ("/review\n-i \\\n", True),
+    ("/review\n--config.model=\"a\n> b\"", True),   # a ">" inside a value is no quoted line
     ("/review\n# The 5\" case\n--config.reasoning_effort=\"low\"", False),   # or in a heading
     ("/ask why is this unsafe?\nThe caller checks it.", True),   # all of it is the question
     ("@argus-review review\nFixed in abc1234.", False),

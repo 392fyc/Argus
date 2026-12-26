@@ -44,9 +44,10 @@ _SLASH_COMMANDS = {
 # Those that take free text: all text after them belongs to the command.
 _TEXT_COMMANDS = {"answer", "ask", "ask_line", "ask_question", "help"}
 
-# A line as PR-Agent splits a request: an open double quote or a backslash takes in the next one,
-# and nothing counts after a word that starts with "#".
-_LINE_RE = re.compile(r'(?:(?<!\S)#[^\n]*|[^"\\\n]|\\.|"(?:[^"\\]|\\.)*"|["\\])+', re.DOTALL)
+# A quoted Markdown line, or a line as PR-Agent splits a request: an open double quote or a backslash
+# takes in the next one, and nothing counts after a "#".
+_LINE_RE = re.compile(
+    r'[^\S\n]*>[^\n]*|(?:#[^\n]*|[^"\\\n]|\\.|"(?:[^"\\]|\\.)*"|["\\])+', re.DOTALL)
 
 
 def should_rewrite_mention(body: str) -> bool:
@@ -86,10 +87,9 @@ def split_answer(text: str):
     name = slash_command(text)
     if not name or name in _TEXT_COMMANDS:
         return text, False
-    unquoted = "\n".join(line for line in text.strip().split("\n") if not QUOTE_PREFIX_RE.match(line))
-    first, *below = _LINE_RE.findall(unquoted)
+    first, *below = [line for line in _LINE_RE.findall(text.lstrip()) if not QUOTE_PREFIX_RE.match(line)]
     options = list(takewhile(_only_options, below))
-    return "\n".join([first, *options]).strip(), len(options) < len(below)
+    return "\n".join([first, *options]), len(options) < len(below)
 
 
 def _only_quotes(text: str) -> bool:
@@ -104,11 +104,11 @@ def only_command(body) -> bool:
     """
     if not isinstance(body, str):
         return False
-    text = body.strip()
+    text = body.lstrip()
     if should_rewrite_mention(body):
         if rewrite_mention(body)[1] == "explicit-trailing-verb":
             return _only_quotes(_COMMAND_MENTION_RE.sub("", body))
-        text = BOT_MENTION_RE.sub("", body).strip()
+        text = BOT_MENTION_RE.sub("", body).lstrip()
     if text.startswith("> ![image]") and "/ask" in text:
         return True  # PR-Agent's form for a question about an image
     return slash_command(text) != "" and not split_answer(text)[1]
