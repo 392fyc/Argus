@@ -64,7 +64,7 @@ Put `.argus/review.toml` at the root of the branch **a PR targets** (its base re
 | `focus` | string | What this project wants checked hardest. |
 | `context_files` | list of paths | Files in the repository (read at the target branch) that Argus reads before reviewing: architecture notes, contribution rules. At most 12; the first 12 are used. |
 | `max_context_chars` | integer, default `60000` | Total characters of all context files together. When the limit is reached the current file is cut with a visible `[TRUNCATED ...]` note and later files are listed as omitted, in list order. Hard ceiling: 300000. |
-| `skip_paths` | list of globs | Findings on these paths are dropped after review. If the diff exceeds the input budget, ordinary patches get priority over matching paths. The report lists up to five known paths omitted from the diff sent to the model, with the total. Explicit context files are independent. `*` does not cross `/`, `**` does; a pattern without `/` matches the file name anywhere (`*.lock`); a trailing `/` skips a directory tree. |
+| `skip_paths` | list of globs | Findings on these paths are dropped after review. If the diff exceeds the input budget, ordinary patches get priority over matching paths. The report lists up to 100 known paths omitted from the diff sent to the model, with the total. Explicit context files are independent. `*` does not cross `/`, `**` does; a pattern without `/` matches the file name anywhere (`*.lock`); a trailing `/` skips a directory tree. |
 
 Example:
 

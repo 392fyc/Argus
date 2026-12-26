@@ -196,6 +196,10 @@ def test_other_handles_and_email_addresses_are_not_triggers():
     ("@argus-review the caller checks this.", False),
     ("@argus-review test coverage for this came with abc1234.", False),
     ("Fixed in abc1234.\n@argus-review review", False),
+    ("/review\r\n\r\nFixed in abc1234.", False),
+    ("@argus-review /config\nFixed in abc1234.", False),
+    ("/review -i\n\n> the finding, quoted", True),
+    ("/ask why is this unsafe?\nThe caller checks it.", True),   # all of it is the question
     ("This case is handled in the caller.", False),
     (None, False),
 ])

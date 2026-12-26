@@ -1165,6 +1165,27 @@ def test_step_back_then_fault_then_recovery(ledger, clock, monkeypatch, op, fail
     assert read_ledger(ledger)["exhausted"] == (op == "exhausted")
 
 
+@pytest.mark.parametrize("op", ["charge", "exhausted"])
+@pytest.mark.parametrize("later", [0, 0.25, 8])
+def test_new_period_amount_survives_a_failed_write_and_a_step_back(ledger, clock, monkeypatch, op, later):
+    ledger.record_cost(4)
+    clock.now = at(2026, 12, 15, 0, 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "_write", lambda *_: (_ for _ in ()).throw(OSError("busy")))
+        if op == "charge":
+            ledger.record_cost(3)
+        else:
+            ledger.mark_exhausted()
+    clock.now = at(2026, 12, 14, 23, 59)
+    if later:
+        ledger.record_cost(later)
+    spent = (3 if op == "charge" else 0) + later
+    for now in (clock.now, at(2026, 12, 20)):   # the cap holds while the clock is behind, and afterwards
+        clock.now = now
+        assert ledger.is_exhausted() == (op == "exhausted" or spent >= 10)
+    assert ledger.snapshot() == (spent, at(2026, 12, 15))
+
+
 @pytest.mark.parametrize("action", ["snapshot", "failed_check"])
 def test_uncommitted_future_period_does_not_reopen_quota(ledger, clock, action, monkeypatch):
     ledger.record_cost(11)

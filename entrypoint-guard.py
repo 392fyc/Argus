@@ -14,7 +14,7 @@ import json
 import os
 
 from argus_events import emitter, EventType
-from mention_rewrite import only_command, should_rewrite_mention, rewrite_mention
+from mention_rewrite import only_command, rewrite_mention, should_rewrite_mention, slash_command
 
 _raw = os.environ.get("ARGUS_ALLOWED_USERS", "").strip()
 ALLOWED_USERS: set = set()
@@ -318,12 +318,14 @@ def _patch_mention_handler():
                                      rewritten=rewritten[:60], method=method)
 
                 # Neither a command nor a request that will be refused gets a paid reply judgment.
+                request = rewritten if method else comment_body
+                runs = slash_command(request)
                 if (body["comment"].get("in_reply_to_id")
                         and isinstance(comment_body, str) and not only_command(comment_body)
-                        and not (method and check_request(rewritten))):
+                        and not (runs and check_request(request))):
                     import asyncio
                     await asyncio.to_thread(_handle_reply_to_argus, original_body, sender)
-                    if not method:
+                    if not runs:
                         return {}  # it holds no request, even if it starts with a path such as /health
 
             return await original_handle(body, event, sender, sender_id,

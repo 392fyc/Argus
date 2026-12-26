@@ -376,22 +376,25 @@ def test_other_failures_get_no_settings_hint(hint_settings):
     assert "--config" not in body
 
 
-@pytest.mark.parametrize("body,judge", [
-    ("@argus-review review --config.model=x", False),
-    ("/review", False),
-    ("@argus-review explain --config.model=x", False),
-    ("@argus-review explain", True),
-    ("This case is handled in the caller.", True),
-    ("/api/v1/github_webhooks is protected by the guard.", True),
-    ("/health is protected when --auth=on is set.", True),
-    ("Fixed in abc1234.\n@argus-review review", True),
-    ("Fixed in abc1234.\n@argus-review review --config.model=x", False),   # judged before the next review
+@pytest.mark.parametrize("body,judge,runs", [
+    ("@argus-review review --config.model=x", False, True),   # PR-Agent gets it, and Argus refuses it there
+    ("/review", False, True),
+    ("@argus-review explain --config.model=x", False, True),
+    ("@argus-review explain", True, True),
+    ("This case is handled in the caller.", True, False),
+    ("/api/v1/github_webhooks is protected by the guard.", True, False),
+    ("@argus-review /api/v1/github_webhooks is protected by the guard.", True, False),
+    ("/health is protected when --auth=on is set.", True, False),
+    ("Fixed in abc1234.\n@argus-review review", True, True),
+    ("Fixed in abc1234.\n@argus-review review --config.model=x", False, True),   # judged before the next review
+    ("/review\n\nFixed in abc1234.", True, True),
+    ("/review --config.model=x\n\nFixed in abc1234.", False, True),
 ])
-def test_reply_routing(monkeypatch, body, judge):
+def test_reply_routing(monkeypatch, body, judge, runs):
     import ast
     import threading
     from unittest.mock import Mock
-    from mention_rewrite import only_command, should_rewrite_mention, rewrite_mention
+    import mention_rewrite as mr
 
     calls, dispatched = [], []
     async def original(payload, *_):
@@ -402,15 +405,14 @@ def test_reply_routing(monkeypatch, body, judge):
     # Load only the wrapper, without starting the application.
     tree = ast.parse((REPO_ROOT / "entrypoint-guard.py").read_text(encoding="utf8"))
     tree.body = [node for node in tree.body if getattr(node, "name", "") == "_patch_mention_handler"]
-    namespace = dict(should_rewrite_mention=should_rewrite_mention, rewrite_mention=rewrite_mention,
-                     only_command=only_command, emitter=Mock(), EventType=Mock(),
-                     _handle_reply_to_argus=lambda *_: calls.append(threading.get_ident()))
+    namespace = {**vars(mr), "emitter": Mock(), "EventType": Mock(),
+                 "_handle_reply_to_argus": lambda *_: calls.append(threading.get_ident())}
     exec(compile(tree, "entrypoint-guard.py", "exec"), namespace)
     namespace["_patch_mention_handler"]()
     payload = {"comment": {"in_reply_to_id": 7, "body": body}}
     asyncio.run(ga.handle_comments_on_pr(payload, "comment", "alice", 1, "created", {}, None))
-    # An ordinary reply holds no request, so it ends here even when it starts with a path.
-    request = rewrite_mention(body)[0] if should_rewrite_mention(body) else body
-    assert dispatched == ([] if judge and request == body else [request])
+    # A reply without a request ends here, even when it starts with a path.
+    request = mr.rewrite_mention(body)[0] if mr.should_rewrite_mention(body) else body
+    assert dispatched == ([request] if runs else [])
     assert len(calls) == int(judge)
     assert threading.get_ident() not in calls

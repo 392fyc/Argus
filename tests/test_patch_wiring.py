@@ -191,12 +191,20 @@ def test_review_budget_priority(patched, monkeypatch, sizes, patterns, expected)
         assert "without patch content" not in body
 
 
-def test_omission_count_is_not_the_display_limit():
-    paths = [SimpleNamespace(filename=f"p{i}.py") for i in range(44)]
+@pytest.mark.parametrize("total,listed", [(44, 43), (150, 100)])
+def test_the_report_names_the_paths_without_patch_content(total, listed):
+    paths = [SimpleNamespace(filename=f"p{i}.py") for i in range(total)]
     body = psf.build_review_body_additions([], 0, paths, prompt_diff="## File: 'p0.py'\n__new hunk__\n1 +ok")
-    assert "43 known paths without patch content in the model input" in body
+    assert f"{total - 1} known paths without patch content in the model input" in body
     omitted = body.split("without patch content in the model input")[-1]
-    assert "p1.py" in omitted and "p5.py" in omitted and "p6.py" not in omitted
+    assert [i for i in range(total) if f"* `p{i}.py`" in omitted] == list(range(1, listed + 1))
+
+
+def test_the_report_names_every_ambiguous_path():
+    names = [n for i in range(4) for n in (f"p{i}.py", f" p{i}.py")]
+    body = psf.build_review_body_additions([], 0, names, prompt_diff="")
+    ambiguous = body.split("Ambiguous patch names")[-1]
+    assert "(8," in ambiguous and all(f"* `{n}`" in ambiguous for n in names)
 
 
 def test_header_only_and_deletion_have_no_patch_content():

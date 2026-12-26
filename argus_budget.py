@@ -508,6 +508,9 @@ class BudgetLedger:
         """
         now = self._clock()
         start, _ = period_bounds(now, self.config)
+        if self._pending:
+            # Like a stored period, that of an amount still to be written survives a clock that steps back.
+            start = max(start, self._pending.period_start)
         state = self._read()
         if state is not None:
             self._last_period = state.period_start

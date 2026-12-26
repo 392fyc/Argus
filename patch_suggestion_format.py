@@ -343,6 +343,9 @@ def _runtime_engine_info():
     return engine_version, model_name
 
 
+MAX_LISTED_PATHS = 100  # per list: GitHub refuses a body of more than 65,536 characters
+
+
 def build_review_body_additions(findings: list, inline_count: int,
                                 diff_files=None, extra_filenames=None,
                                 dual_section=None, second_model=None, show_models=True,
@@ -429,15 +432,17 @@ def build_review_body_additions(findings: list, inline_count: int,
             counts = Counter(n.strip() for n in file_list)
             ambiguous = [n for n in file_list if counts[n.strip()] > 1 or len(n.splitlines()) != 1]
             if ambiguous:
-                parts.append(f"Ambiguous patch names, coverage unknown ({len(ambiguous)}, up to 5 shown):")
-                parts.extend(f"* `{n}`" for n in ambiguous[:5])
+                parts.append(f"Ambiguous patch names, coverage unknown ({len(ambiguous)}, "
+                             f"up to {MAX_LISTED_PATHS} shown):")
+                parts.extend(f"* `{n}`" for n in ambiguous[:MAX_LISTED_PATHS])
             unknown = set(ambiguous)
             missing = [n for n in file_list if n not in unknown and f"## File: '{n.strip()}'" not in lines]
             if missing:
                 parts.append("")
-                parts.append(f"{len(missing)} known paths without patch content in the model input (up to 5 shown):")
+                parts.append(f"{len(missing)} known paths without patch content in the model input "
+                             f"(up to {MAX_LISTED_PATHS} shown):")
                 parts.append("")
-                parts.extend(f"* `{f}`" for f in missing[:5])
+                parts.extend(f"* `{f}`" for f in missing[:MAX_LISTED_PATHS])
         parts.append("")
         parts.append("</details>")
         parts.append("")

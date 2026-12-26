@@ -38,6 +38,9 @@ _SLASH_COMMANDS = {
     "settings", "similar_issue", "update_changelog",
 }
 
+# Those that take free text: what follows them, on any line, belongs to the command.
+_TEXT_COMMANDS = {"answer", "ask", "ask_line", "ask_question", "help"}
+
 
 def should_rewrite_mention(body: str) -> bool:
     """True if body contains a direct (non-quoted) @argus-review mention.
@@ -55,23 +58,34 @@ def should_rewrite_mention(body: str) -> bool:
     return False
 
 
+def slash_command(body) -> str:
+    """The PR-Agent command a text starts with, or "" when it starts with anything else, such as a path."""
+    first = body.split(maxsplit=1)[0] if isinstance(body, str) and body.strip() else ""
+    name = first.lstrip("/").lower()
+    return name if first.startswith("/") and name in _SLASH_COMMANDS else ""
+
+
+def _only_quotes(text: str) -> bool:
+    return all(not line.strip() or QUOTE_PREFIX_RE.match(line) for line in text.split("\n"))
+
+
 def only_command(body) -> bool:
     """True if a comment gives a command and says nothing else, so it answers no finding.
 
     A question without a verb ("@argus-review the caller checks this") and a fix
-    summary that ends with "@argus-review review" also carry an answer: False.
+    summary before "@argus-review review" or below "/review" also carry an answer: False.
     """
     if not isinstance(body, str):
         return False
     text = body.strip()
     if should_rewrite_mention(body):
         if rewrite_mention(body)[1] == "explicit-trailing-verb":
-            own = _COMMAND_MENTION_RE.sub("", body).split("\n")
-            return all(not line.strip() or QUOTE_PREFIX_RE.match(line) for line in own)
+            return _only_quotes(_COMMAND_MENTION_RE.sub("", body))
         text = BOT_MENTION_RE.sub("", body).strip()
     if text.startswith("> ![image]") and "/ask" in text:
         return True  # PR-Agent's form for a question about an image
-    return text.startswith("/") and text.split()[0].lstrip("/").lower() in _SLASH_COMMANDS
+    command = slash_command(text)
+    return command in _TEXT_COMMANDS or (command != "" and _only_quotes(text.partition("\n")[2]))
 
 
 def _line_containing(body: str, pos: int) -> str:
