@@ -41,27 +41,21 @@ response_language="zh-CN" # Language locales code for PR responses in ISO 3166 a
 # survive clip_tokens and reach the review prompt's {{description}}. With 500,
 # bodies >~500 tokens were head-clipped and the trailing issue refs were
 # dropped, making the ticket-compliance extra_instructions rule false-positive
-# "missing keyword" (PR #475). 3000 is well within max_model_tokens=32000; the
-# extra input tokens are modest and only apply on /describe,/review,/improve.
+# "missing keyword" (PR #475).
 max_description_tokens = 3000
 max_commits_tokens = 500
-# Argus #49: 32000 -> 80000. The budget for one /review prompt is now roughly
-#   fixed prompt (~4k) + project context (.argus/review.toml, up to 60000 chars,
-#   about 15-20k tokens for English/code, more for CJK text) + the diff.
-# The old 32000 left ~28k tokens for the diff; with 30 lines of context before and
-# 10 after every hunk (below) a diff is commonly 1.5-2.5x larger, so the diff
-# share is raised to ~56k. Otherwise PR-Agent's large_patch_policy="clip" would
-# cut files out of the diff, which is what this setting must prevent. Sizes are
-# estimates, not measurements; check the "tokens" in the first real runs.
-# Worst case input is 80k tokens (about $0.16 at $2.00 per 1M input tokens).
+# Argus #49: 80,000 tokens leave room for project rules and changes across the PR.
+# If the extended diff does not fit, PR-Agent 0.38.0 retries without extra
+# context lines and skips whole file patches that still do not fit.
+# large_patch_policy does not control /review.
 max_model_tokens = 80000 # Limits the maximum number of tokens that can be used by any model, regardless of the model's default capabilities.
 custom_model_max_tokens=272000 # for models not in the default list
 model_token_count_estimate_factor=0.3 # factor to increase the token count estimate, in order to reduce likelihood of model failure due to too many tokens - applicable only when requesting an accurate estimate.
 # patch extension logic
 patch_extension_skip_types =[".md",".txt"]
 allow_dynamic_context=true
-max_extra_lines_before_dynamic_context = 30 # will try to include up to 30 extra lines before the hunk in the patch, until we reach an enclosing function or class
-patch_extra_lines_before = 30 # Number of extra lines (+3 default ones) to include before each hunk in the patch (Argus #49: 5 -> 30, so the model sees the code around a change)
+max_extra_lines_before_dynamic_context = 30 # Look back this far for a matching hunk header in unchanged context.
+patch_extra_lines_before = 30 # Static limit: 10 lines in PR-Agent 0.38.0. Up to 30 with allow_dynamic_context=true.
 patch_extra_lines_after = 10 # Number of extra lines (+3 default ones) to include after each hunk in the patch (Argus #49: 1 -> 10)
 secret_provider="" # "" (disabled), "google_cloud_storage", or "aws_secrets_manager" for secure secret management
 cli_mode=false
@@ -108,9 +102,7 @@ final_update_message = true
 # review labels
 enable_review_labels_security=true
 enable_review_labels_effort=false
-# Argus always reviews the whole PR (patch_suggestion_format.py ignores "-i"), so the
-# three incremental-review settings below have no effect; they stay only because
-# PR-Agent's configuration schema defines them.
+# Argus ignores -i, so these incremental review thresholds do not apply.
 require_all_thresholds_for_incremental_review=false
 minimal_commits_for_incremental_review=0
 minimal_minutes_for_incremental_review=0
@@ -173,10 +165,10 @@ decouple_hunks = false
 # self-review checkbox
 demand_code_suggestions_self_review=false # add a checkbox for the author to self-review the code suggestions
 code_suggestions_self_review_text= "**Author self-review**: I have reviewed the PR code suggestions, and addressed the relevant ones."
-approve_pr_on_self_review=false # if true, the PR will be auto-approved after the author clicks on the self-review checkbox
+approve_pr_on_self_review=false
 fold_suggestions_on_self_review=true # if true, the code suggestions will be folded after the author clicks on the self-review checkbox
 
-[pr_custom_prompt] # /custom_prompt #
+[pr_custom_prompt]
 prompt = """\
 The code suggestions should focus only on the following:
 - ...
@@ -201,10 +193,10 @@ extra_instructions = ""
 add_pr_link=true
 skip_ci_on_push=true
 
-[pr_analyze] # /analyze #
+[pr_analyze]
 enable_help_text=true
 
-[pr_test] # /test #
+[pr_test]
 extra_instructions = ""
 testing_framework = "" # specify the testing framework you want to use
 num_tests=3            # number of tests to generate. max 5.
@@ -213,7 +205,7 @@ file = ""              # in case there are several components with the same name
 class_name = ""        # in case there are several methods with the same name in the same file, you can specify the relevant class name
 enable_help_text=false
 
-[pr_improve_component] # /improve_component #
+[pr_improve_component]
 num_code_suggestions=4
 extra_instructions = ""
 file = ""              # in case there are several components with the same name, you can specify the relevant file
@@ -270,7 +262,7 @@ push_trigger_wait_for_initial_review = true
 push_trigger_pending_tasks_backlog = true
 push_trigger_pending_tasks_ttl = 300
 # Push-triggered runs are off (handle_push_trigger = false above, Argus #56); these commands
-# would apply only if that switch were turned back on. A review always reads the whole PR.
+# would apply only if that switch were turned back on.
 push_commands = [
     "/describe",
     "/review",
@@ -406,12 +398,12 @@ pr_commands = [
 # finding's issue_header (see _get_review_severity); the review prompt asks the
 # model to use headers that map to Medium or higher.
 min_severity = "Medium"
-# Drop a finding that repeats an existing Argus thread on the same file (resolved,
-# answered by the author, or still open).
+# Drop repeats of open threads, threads a person resolved or answered,
+# and threads where Argus judged a reply.
 suppress_repeated_findings = true
-# The project context from .argus/review.toml may use at most this share of
-# max_model_tokens (counted with the model tokenizer); beyond that it is cut and
-# the cut is stated in the prompt. This keeps context from squeezing out the diff.
+# This fraction of max_model_tokens limits project context from .argus/review.toml.
+# The prompt marks files cut or omitted to fit. If the whole block still exceeds
+# the limit, Argus leaves it out and reports the omission only in the host log.
 context_token_ratio = 0.25
 # Settings a trigger comment may change for that one command (Argus #63), for example
 # "@argus-review review --config.ai_timeout=600". Any other "--section.key=value"
@@ -424,7 +416,7 @@ reasoning_efforts = ["low", "medium", "high"] # values --config.reasoning_effort
 # on fixed_period_anchor and every 30 days relative to that date.
 # The cap itself (monthly_usd) is not set here: this repository is public, so
 # the owner sets ARGUS_BUDGET__MONTHLY_USD in the deployment host's .env
-# (Argus #65). Without it no model call is made.
+# (Argus #65). Without it the GPT line stops.
 fixed_period_anchor = "2026-12-14"
 timezone = "Asia/Tokyo"
 # Charged when a successful call returns no token usage, so a call is never free.
@@ -452,9 +444,8 @@ effort = "high"          # low | medium | high | xhigh | max
 max_tokens = 32000       # thinking counts toward it
 
 [argus_budget_anthropic]
-# The Claude line's own spend cap, same rules as [argus_budget]. The cap is set on
-# the deployment host as ARGUS_BUDGET_ANTHROPIC__MONTHLY_USD in .env; without it
-# the Claude line makes no call and reviews run on GPT alone.
+# Set the Claude cap with ARGUS_BUDGET_ANTHROPIC__MONTHLY_USD on the host.
+# Without it Claude makes no calls.
 reset_day = 1            # 1-28
 timezone = "Asia/Tokyo"
 missing_usage_usd = 0.20
