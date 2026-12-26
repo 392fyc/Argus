@@ -75,8 +75,9 @@ def slash_command(body) -> str:
 
 def _only_options(line: str) -> bool:
     """True for a blank line and one that holds only options such as --config.ai_timeout=600."""
-    args = request_args("/ " + line)  # none for a text PR-Agent cannot split
-    return all(re.match(r"--?[A-Za-z]|$", arg.strip()) for arg in args) if args else not line.strip()
+    args = [arg for arg in map(str.strip, request_args("/ " + line)) if arg]
+    # No arguments, but some text: a heading, or a text PR-Agent cannot split.
+    return all(re.match(r"--?[A-Za-z]", arg) for arg in args) if args else not line.strip()
 
 
 def split_answer(text: str):
