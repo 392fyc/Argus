@@ -204,12 +204,8 @@ fi
 mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || true
 
 # Replace the file in one step, so an interrupted write cannot leave half a state.
-# Each run has its own temporary file: a scheduled and a manual run may overlap.
-state_tmp=$(mktemp "$STATE_FILE.tmp.XXXXXX")
-trap 'rm -f -- "$state_tmp"' EXIT
-chmod 644 "$state_tmp"  # mktemp lets only the owner read it
-printf '{"interval_days": %d, "last_run": "%s"}\n' "$NEW_INTERVAL" "$TODAY" > "$state_tmp"
-mv -f "$state_tmp" "$STATE_FILE"
+printf '{"interval_days": %d, "last_run": "%s"}\n' "$NEW_INTERVAL" "$TODAY" > "$STATE_FILE.tmp"
+mv -f "$STATE_FILE.tmp" "$STATE_FILE"
 echo "[self-check] State saved: interval=${NEW_INTERVAL} days, last_run=${TODAY}"
 
 echo "[self-check] Completed at $(date -u +%Y-%m-%dT%H:%M:%SZ)"

@@ -258,7 +258,6 @@ def test_gpt_budget_adapter_caps_cross_call_and_charges_cancellation():
 
 def install_patches(monkeypatch, upstream_run, scan=lambda: 0):
     """Apply Argus's patches around a replaced PR-Agent run; returns (scan threads, notices)."""
-    from pr_agent.algo import pr_processing
     from pr_agent.config_loader import get_settings
     from pr_agent.git_providers.github_provider import GithubProvider
     from pr_agent.tools.pr_code_suggestions import PRCodeSuggestions
@@ -267,7 +266,6 @@ def install_patches(monkeypatch, upstream_run, scan=lambda: 0):
     import patch_suggestion_format as formatting
 
     for cls, names in (
-        (pr_processing, ("generate_full_patch", "pr_generate_extended_diff")),
         (GithubProvider, ("auto_approve", "publish_persistent_comment", "publish_comment")),
         (PRReviewer, ("__init__", "parse_incremental", "_prepare_pr_review", "run")),
         (PRCodeSuggestions, ("push_inline_code_suggestions",)),

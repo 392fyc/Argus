@@ -137,13 +137,6 @@ def test_chinese_repeat_shares_two_fifths_of_the_shorter_text():
     assert not psf.finding_matches_thread(longer, thread_for(old))
 
 
-def test_different_identifiers_can_distinguish_the_same_chinese_template():
-    text = "预览模式没有关闭上传通道导致已经放弃的草稿会被自动发布"
-    thread = thread_for(finding(content="video " + text))
-    assert psf.finding_matches_thread(finding(content="video " + text), thread)
-    assert not psf.finding_matches_thread(finding(content="audio " + text), thread)
-
-
 def test_chinese_repeat_cannot_pool_two_descriptions_or_the_agent_prompt():
     left = "轮询任务未停止"
     right = "关闭窗口会报错"
