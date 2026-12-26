@@ -2440,8 +2440,7 @@ def apply_patch():
                 if hasattr(self.git_provider, 'pr') and hasattr(self.git_provider.pr, 'comments_list'):
                     for c in getattr(self.git_provider.pr, 'comments_list', []):
                         if getattr(c, 'is_temporary', False):
-                            n = len(inline_comments)
-                            c.edit(f"💬 Review complete — **{n} findings** | {reason}")
+                            c.edit("💬 Review complete. See the report on this pull request.")
                             break
             except Exception:
                 try:

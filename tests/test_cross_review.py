@@ -298,7 +298,7 @@ def publish(monkeypatch):
             self.git_provider._argus_review_body = "PR Reviewer Guide\n\n" + guide
 
         _, notices = install_patches(monkeypatch, upstream_run, scan)
-        created, statuses = [], list(failures)
+        created, statuses, notes = [], list(failures), []
 
         def create_review(**kw):
             if statuses:
@@ -308,11 +308,13 @@ def publish(monkeypatch):
         provider = SimpleNamespace(
             last_commit_id=SimpleNamespace(sha=HEAD), pr_num=1, repo="example/repo",
             diff_files=[SimpleNamespace(filename=FILE, patch=PATCH)],
-            pr=SimpleNamespace(create_review=create_review))
+            # The "Preparing review..." comment that PR-Agent could not delete.
+            pr=SimpleNamespace(create_review=create_review,
+                               comments_list=[SimpleNamespace(is_temporary=True, edit=notes.append)]))
         prediction = {"review": {"key_issues_to_review": list(issues), "security_concerns": "No"}}
         asyncio.run(PRReviewer.run(SimpleNamespace(
             git_provider=provider, _argus_incomplete=incomplete, prediction=yaml.safe_dump(prediction))))
-        return created[0] if created else {"body": notices[-1], "comments": []}
+        return dict(created[0] if created else {"body": notices[-1], "comments": []}, note=notes[0])
 
     return run
 
@@ -349,6 +351,7 @@ def test_a_review_without_its_inline_comments_does_not_claim_them(publish, failu
     assert len(review["comments"]) == inline
     assert f"**Actionable comments posted: {inline}**" in review["body"]
     assert ("1 finding(s) not posted inline" in review["body"]) == (not inline)
+    assert not any(c.isdigit() for c in review["note"])     # only the report counts
 
 
 def test_a_reply_judged_before_the_review_does_not_count_for_it(publish):
