@@ -514,3 +514,16 @@ def test_dual_review_event_records_the_repository_name(monkeypatch):
     reviewer = SimpleNamespace(git_provider=SimpleNamespace(repo="example/repo", pr_num=75))
     dual._emit(reviewer, "gpt", SimpleNamespace(model="claude"), {})
     assert sent and sent[0]["repo"] == "example/repo"
+
+
+def test_partial_draft_keeps_valid_claim_in_both_review_modes(replay):
+    mixed = yaml.safe_load(draft("usable"))
+    mixed["review"]["key_issues_to_review"].append({"relevant_file": 42})
+    text = yaml.safe_dump(mixed)
+    merged, stats = dual.merge_predictions(text, draft(), lambda s, **_: yaml.safe_load(s))
+    kept = yaml.safe_load(merged)["review"]["key_issues_to_review"]
+    assert [f["issue_content"] for f in kept] == ["usable"]
+    assert "不完整" in dual.comparison_section(stats, "g", "c")
+    reviewer, calls, event = replay(text, draft())
+    assert event["cross_state"] == "partial" and len(calls) == 2
+    assert len(reviewer._argus_dual["pending"]) == 1

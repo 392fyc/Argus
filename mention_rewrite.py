@@ -16,7 +16,7 @@ fired and the PR stalled in a nit-loop (Argus #23 / Mercury PR #253).
 import re
 
 # Matches @argus-review or @argus-review[bot], plus any trailing whitespace.
-BOT_MENTION_RE = re.compile(r'@argus-review(?:\[bot\])?\s*', re.IGNORECASE)
+BOT_MENTION_RE = re.compile(r'(?<![A-Za-z0-9_.+-])@argus-review(?![A-Za-z0-9_-])(?:\[bot\])?\s*', re.IGNORECASE)
 
 # A line beginning with '>' is a Markdown quote — a mention there is not a trigger.
 QUOTE_PREFIX_RE = re.compile(r'^\s*>')

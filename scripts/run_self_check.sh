@@ -16,7 +16,8 @@
 #   ARGUS_REPO_DIR    — absolute path to Argus repo on NAS (default: directory of this script's parent)
 #
 # Optional:
-#   SELF_CHECK_DAYS         — analysis window in days (default: 3)
+#   SELF_CHECK_DAYS         — shortest analysis window in days (default: 3); a run
+#                             always reaches back to the last successful one
 #   SELF_CHECK_MAX_ISSUES   — cap on Issues per run (default: 5)
 #   SELF_CHECK_DRY_RUN      — set to 1 to preview without filing
 #   USE_DIRECT_PYTHON       — set to 1 to skip Codex and run python3 directly in the container
@@ -125,8 +126,13 @@ if [ -n "$LAST_RUN" ]; then
     echo "[self-check] Skipping: ${DAYS_SINCE} day(s) since last run; interval is ${CURRENT_INTERVAL} days."
     exit 0
   fi
+  # last_run is a date, so include its partial day as well as any delayed days.
+  if [ "$_last" -gt 0 ] && [ "$DAYS" -le "$DAYS_SINCE" ]; then
+    DAYS=$((DAYS_SINCE + 1))
+  fi
 fi
 
+TODAY=$(date +%Y-%m-%d)
 echo "[self-check] Starting at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "[self-check] Window: ${DAYS} days | max-issues: ${MAX_ISSUES} | dry-run: ${DRY_RUN} | interval: ${CURRENT_INTERVAL} days"
 
@@ -173,7 +179,6 @@ else
 fi
 
 # ── Update adaptive schedule state ───────────────────────────────────────────
-TODAY=$(date +%Y-%m-%d)
 if [ $DOCKER_EXIT -eq 0 ]; then
   # Quiet run: no issues filed — gradually widen interval
   NEW_INTERVAL=$(( CURRENT_INTERVAL + 1 ))

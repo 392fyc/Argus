@@ -52,6 +52,7 @@ class ProblemCluster:
     evidence: List[str] = field(default_factory=list)  # observed facts
     hypothesis: str = ""  # UNVERIFIED hypothesis
     signature: str = ""  # sha256 used for deduplication
+    local_samples: List[str] = field(default_factory=list)  # never passed to public Markdown
 
     def __post_init__(self) -> None:
         # One open Issue per problem type: the title carries counts that change
@@ -128,6 +129,8 @@ def analyze(
             title="No events recorded in analysis window",
             evidence=[
                 "Sink file exists but zero events found in the requested time window.",
+            ],
+            local_samples=[
                 f"Sink: {resolved_path}",
             ],
             hypothesis=(
@@ -150,6 +153,8 @@ def analyze(
             title=f"ERROR spike: {len(error_events)} errors in window",
             evidence=[
                 f"Observed {len(error_events)} ERROR events.",
+            ],
+            local_samples=[
                 f"Distinct messages ({len(messages)}): "
                 + "; ".join(messages[:5])
                 + ("…" if len(messages) > 5 else ""),
@@ -192,14 +197,18 @@ def analyze(
         ))
 
     # ── 4. Resolution gap (ACCEPT without subsequent THREAD_RESOLVED) ────────
-    # Use latest-timestamp comparison per thread_path so that a thread which
+    # Use latest-timestamp comparison per thread (path for older events) so that a thread which
     # was resolved *before* a later ACCEPT is correctly flagged as unresolved.
     _min_dt = datetime.min.replace(tzinfo=timezone.utc)
+
+    def thread_key(e):
+        identity = e.payload.get("thread_id") or e.payload.get("thread_path")
+        return (e.repo, e.pr_number, identity) if identity else None
 
     last_accept: dict = {}
     for e in reply_events:
         if e.payload.get("verdict") == "ACCEPT":
-            path = e.payload.get("thread_path")
+            path = thread_key(e)
             if path:
                 try:
                     ts = datetime.fromisoformat(e.timestamp)
@@ -213,7 +222,7 @@ def analyze(
     last_resolved: dict = {}
     for e in events:
         if e.event_type == EventType.THREAD_RESOLVED:
-            path = e.payload.get("thread_path")
+            path = thread_key(e)
             if path:
                 try:
                     ts = datetime.fromisoformat(e.timestamp)
@@ -239,11 +248,8 @@ def analyze(
             evidence=[
                 f"{len(last_accept)} ACCEPT verdicts, "
                 f"{len(last_resolved)} THREAD_RESOLVED events.",
-                f"{len(unresolved_accepts)} thread paths have ACCEPT more recent "
+                f"{len(unresolved_accepts)} threads have ACCEPT more recent "
                 "than their last THREAD_RESOLVED (or were never resolved).",
-                "Sample paths: "
-                + ", ".join(sorted(unresolved_accepts)[:3])
-                + ("…" if len(unresolved_accepts) > 3 else ""),
             ],
             hypothesis=(
                 "UNVERIFIED: _resolve_thread() may have failed silently after "
@@ -266,6 +272,8 @@ def analyze(
             title=f"{len(blocked_events)} blocked requests in window",
             evidence=[
                 f"Observed {len(blocked_events)} REQUEST_BLOCKED events.",
+            ],
+            local_samples=[
                 f"Distinct actors ({len(actors)}): "
                 + ", ".join(actors[:5])
                 + ("…" if len(actors) > 5 else ""),

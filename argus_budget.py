@@ -420,6 +420,8 @@ class BudgetLedger:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._thread_lock = threading.RLock()
         self._degraded = None      # reason string while the ledger cannot be written
+        self._last_period = None  # last known disk period, used only when recording
+        self._pending = None  # period, unrecorded spend and provider stop in this worker
         self._notified_mem = set()  # periods already announced by this process
 
     # -- low level ---------------------------------------------------
@@ -493,6 +495,7 @@ class BudgetLedger:
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, self.path)
+            self._last_period = state.period_start
         finally:
             with contextlib.suppress(OSError):
                 os.remove(tmp)
@@ -506,6 +509,8 @@ class BudgetLedger:
         now = self._clock()
         start, _ = period_bounds(now, self.config)
         state = self._read()
+        if state is not None:
+            self._last_period = state.period_start
         if state is None:
             return self._fresh_state(start), True
         if state.period_start.astimezone(timezone.utc) < start.astimezone(timezone.utc):
@@ -533,9 +538,8 @@ class BudgetLedger:
                 except _LedgerCorrupt as e:
                     raise BudgetExhausted(f"budget ledger {self.path} is unusable: {e}",
                                           next_reset=self.next_reset())
-                if changed or self._degraded:
-                    self._write(state)  # also probes that the ledger is writable
-                    self._degraded = None
+                if changed or self._degraded or self._pending:
+                    self._flush(state)
                 if self._is_spent(state):
                     # The reason can reach a public PR comment: no amounts in it (Argus #65).
                     if self.config.monthly_usd is None:
@@ -559,38 +563,38 @@ class BudgetLedger:
         except BudgetExhausted:
             return True
 
+    def _flush(self, state):
+        """Under both locks, apply this worker's pending delta to the latest disk state once."""
+        if self._pending and self._pending.period_start >= state.period_start:
+            state.spent_usd += self._pending.spent_usd
+            state.exhausted |= self._pending.exhausted
+        self._write(state)
+        self._pending = self._degraded = None
+
+    def _record(self, usd=0.0, exhausted=False):
+        with self._thread_lock:
+            start, _ = period_bounds(self._clock(), self.config)
+            start = max(start, self._last_period or start)
+            if self._pending is None or self._pending.period_start < start:
+                self._pending = self._fresh_state(start)
+            self._pending.spent_usd += max(float(usd), 0.0)
+            self._pending.exhausted |= exhausted
+            try:
+                with self._locked():
+                    state, _ = self._current()
+                    # Keep the effective period even if the write fails.
+                    self._pending.period_start = state.period_start
+                    self._flush(state)
+                    return state.spent_usd
+            except (_LedgerCorrupt, OSError, TimeoutError) as e:
+                print(f"[Argus Budget] ledger update pending: {e}")
+                return None
+
     def record_cost(self, usd):
-        """Add ``usd`` to this period's spending."""
-        try:
-            with self._locked():
-                state, _ = self._current()
-                state.spent_usd += max(float(usd), 0.0)
-                self._write(state)
-                self._degraded = None
-                return state.spent_usd
-        except _LedgerCorrupt as e:
-            print(f"[Argus Budget] cost not recorded, ledger unusable: {e}")
-        except (OSError, TimeoutError) as e:
-            # Spending could not be recorded: refuse further calls until a
-            # write succeeds again (check() re-probes).
-            self._degraded = f"ledger not writable: {e}"
-            print(f"[Argus Budget] cost not recorded: {e}")
-        return None
+        return self._record(usd)
 
     def mark_exhausted(self):
-        """Record that the provider says the quota is gone for this period."""
-        try:
-            with self._locked():
-                state, _ = self._current()
-                state.exhausted = True
-                self._write(state)
-        except (_LedgerCorrupt, OSError, TimeoutError) as e:
-            self._degraded = f"could not record exhaustion: {e}"
-            print(f"[Argus Budget] could not record exhaustion: {e}")
-
-    def claim_notification(self) -> bool:
-        """True when the caller should try to post the notice now (see claim_notice)."""
-        return self.claim_notice() > 0
+        self._record(exhausted=True)
 
     def confirm_notification(self):
         """Record that the notice was posted, so it is never tried again this period."""
@@ -619,7 +623,7 @@ class BudgetLedger:
                     # No readable ledger to record the notice in: once per process.
                     return self._claim_in_memory("corrupt")
                 if not self._is_spent(state):
-                    return False
+                    return 0
                 key = state.period_start.isoformat()
                 if state.notified or key in self._notified_mem:
                     return 0
@@ -831,13 +835,16 @@ def exhausted_comment(spent_usd, config: BudgetConfig, next_reset, reason="",
             + (continues if review_continues else
                "Argus 不审查此 PR 或其他 PR，本期内也不会再发这条提示。")
         )
+    if reason and reason.startswith("budget ledger "):
+        return ("⚠️ **Argus 账本暂不可用，请维护者检查主机日志。**"
+                + (" GPT 线路暂停，仅 review 可以转由 Claude 审查，其他命令不能转交。" if review_continues else " 审查暂时停止。"))
     return (
         "⚠️ **Argus 本期审查额度已用完**\n\n"
         + ("本期内" + continues if review_continues else
            "本期内 Argus 不再审查此 PR 或其他 PR，也不会再发这条提示。")
         + "\n\n"
         f"下次重置：{next_reset.strftime('%Y-%m-%d %H:%M')}（{config.timezone}）。"
-        + (f"\n\n原因：{reason}" if reason else "")
+        + (f"\n\n原因：{reason}" if reason in ("budget used up", "provider reported the quota used up") else "")
     )
 
 

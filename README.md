@@ -10,7 +10,7 @@ Argus gives advice. It never blocks a merge and never approves one: every review
 
 | Rule | Behaviour |
 |------|-----------|
-| **Whole PR** | Every review reads the whole PR diff, never only the latest commit (a typed `-i` is ignored). |
+| **Whole PR** | Reviews start from the whole PR, ignoring incremental mode. File filters and the input budget may omit files or hunks. The footer counts known paths, not files read by the model. |
 | **On request only** | Argus reviews only when someone comments `@argus-review review` (or `/review`); opening a PR or pushing to it starts nothing (`handle_pr_actions = []`, `handle_push_trigger = false`), because every run costs money. A reviewed repository could turn push reviews back on in its own `.pr_agent.toml` (`[github_app] handle_push_trigger = true`, read through `use_repo_settings_file`); none of the five repositories has one. |
 | **Knows the project** | A repository can describe itself in `.argus/review.toml` on the PR's target branch: what to focus on, which architecture/rule documents to read, which paths to ignore. See [Project modules](#project-modules-argusreviewtoml). |
 | **Advice only** | Reviews are always `COMMENT`. Findings are suggestions; the footer says "advice only" (仅供参考), and a `CHANGES_REQUESTED` review left by an earlier Argus version is dismissed at the start of the next review. There is no `REQUEST_CHANGES` and no `APPROVE` anywhere in the code, and PR-Agent's own auto-approve is disabled. |
@@ -43,7 +43,7 @@ GitHub PR event
 Argus: PR-Agent 0.38.0 + patches (Docker, QNAP NAS)
     |-- budget check (argus_budget.py): stop if the current period's cap is used up
     |-- read .argus/review.toml + context files from the PR's target branch (argus_context.py)
-    |-- fetch the whole PR diff (30 lines of context before each change, 10 after) — `.gitignore` included, which PR-Agent's default extension filter drops (Argus #58)
+    |-- prepare the PR diff within the available input budget — `.gitignore` included, which PR-Agent's default extension filter drops (Argus #58)
     |-- gpt-6.2-sol through OpenAI Responses, reasoning effort "high"
     |   (with the dual review on, argus_dual.py also runs claude-opus-5-5 and cross-checks the two)
     |-- drop findings: skip_paths, below the severity threshold, repeats of existing threads;
@@ -64,7 +64,7 @@ Put `.argus/review.toml` at the root of the branch **a PR targets** (its base re
 | `focus` | string | What this project wants checked hardest. |
 | `context_files` | list of paths | Files in the repository (read at the target branch) that Argus reads before reviewing: architecture notes, contribution rules. At most 12; the first 12 are used. |
 | `max_context_chars` | integer, default `60000` | Total characters of all context files together. When the limit is reached the current file is cut with a visible `[TRUNCATED ...]` note and later files are listed as omitted, in list order. Hard ceiling: 300000. |
-| `skip_paths` | list of globs | Findings on these paths are dropped. `*` does not cross `/`, `**` does; a pattern without `/` matches the file name anywhere (`*.lock`); a trailing `/` skips a directory tree. |
+| `skip_paths` | list of globs | Findings on these paths are dropped after review. If the diff exceeds the input budget, ordinary patches get priority over matching paths. The report lists up to five known paths omitted from the diff sent to the model, with the total. Explicit context files are independent. `*` does not cross `/`, `**` does; a pattern without `/` matches the file name anywhere (`*.lock`); a trailing `/` skips a directory tree. |
 
 Example:
 
@@ -111,7 +111,7 @@ The configuration asks for zh-CN replies, and PR-Agent adds that language instru
 
 ### Prompt size
 
-`max_model_tokens = 80000` (was 32000) and `patch_extra_lines_before/after = 30/10` (were 5/1), so the model sees the code around each change. These are estimates, not measurements: fixed prompt about 4k tokens, project context up to 60000 characters (roughly 15-20k tokens for English/code, more for CJK), and a diff budget of about 56k tokens, because 30/10 lines of context make a diff commonly 1.5-2.5x larger. A budget that is too small makes PR-Agent clip files out of the diff (`large_patch_policy = "clip"`). The project context from `.argus/review.toml` is also capped by tokens, counted with the model tokenizer (PR-Agent's `TokenHandler`): at most `[argus_review] context_token_ratio` (default 0.25, so 20000 tokens) of `max_model_tokens`. Over that, the context is cut further and the cut is stated in the prompt, so context cannot squeeze out the diff. The setting also applies to `/describe` and `/improve`. Worst-case input is 80k tokens, about 0.16 USD at 2.00 USD per million input tokens.
+`max_model_tokens = 80000` (was 32000) and `patch_extra_lines_before/after = 30/10` (were 5/1), so the model sees the code around each change. PR-Agent 0.38.0 adds at most 10 lines on each side, so 30 has the effect of 10. These are estimates, not measurements: fixed prompt about 4k tokens, project context up to 60000 characters (roughly 15-20k tokens for English/code, more for CJK), and a diff budget of about 56k tokens, because the extra lines make a diff commonly 1.5-2.5x larger. A budget that is too small makes PR-Agent clip files out of the diff (`large_patch_policy = "clip"`). The project context from `.argus/review.toml` is also capped by tokens, counted with the model tokenizer (PR-Agent's `TokenHandler`): at most `[argus_review] context_token_ratio` (default 0.25, so 20000 tokens) of `max_model_tokens`. Oversized context is shortened. If even the remaining text and notices cannot fit, the whole context block is omitted and only the host log records why. The setting also applies to `/describe` and `/improve`. Worst-case input is 80k tokens, about 0.16 USD at 2.00 USD per million input tokens.
 
 ## Budget
 

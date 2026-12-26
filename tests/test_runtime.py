@@ -374,3 +374,37 @@ def test_other_failures_get_no_settings_hint(hint_settings):
     hint_settings(300, "high")
     body = ab.failure_comment("review", ConnectionError("x"))
     assert "--config" not in body
+
+
+@pytest.mark.parametrize("body,judge", [
+    ("@argus-review review --config.model=x", False),
+    ("/review", False),
+    ("@argus-review explain --config.model=x", False),
+    ("@argus-review explain", True),
+    ("This case is handled in the caller.", True),
+])
+def test_reply_routing(monkeypatch, body, judge):
+    import ast
+    import threading
+    from unittest.mock import Mock
+    from mention_rewrite import should_rewrite_mention, rewrite_mention
+
+    calls, dispatched = [], []
+    async def original(payload, *_):
+        dispatched.append(payload["comment"]["body"])
+
+    ga = SimpleNamespace(handle_comments_on_pr=original)
+    monkeypatch.setitem(sys.modules, "pr_agent.servers", SimpleNamespace(github_app=ga))
+    # Load only the wrapper, without starting the application.
+    tree = ast.parse((REPO_ROOT / "entrypoint-guard.py").read_text(encoding="utf8"))
+    tree.body = [node for node in tree.body if getattr(node, "name", "") == "_patch_mention_handler"]
+    namespace = dict(should_rewrite_mention=should_rewrite_mention, rewrite_mention=rewrite_mention,
+                     emitter=Mock(), EventType=Mock(),
+                     _handle_reply_to_argus=lambda *_: calls.append(threading.get_ident()))
+    exec(compile(tree, "entrypoint-guard.py", "exec"), namespace)
+    namespace["_patch_mention_handler"]()
+    payload = {"comment": {"in_reply_to_id": 7, "body": body}}
+    asyncio.run(ga.handle_comments_on_pr(payload, "comment", "alice", 1, "created", {}, None))
+    assert dispatched == [rewrite_mention(body)[0] if should_rewrite_mention(body) else body]
+    assert len(calls) == int(judge)
+    assert threading.get_ident() not in calls

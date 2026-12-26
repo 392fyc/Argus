@@ -192,6 +192,9 @@ def _handle_reply_to_argus(body, sender):
             if comments_data.get("totalCount", 0) > len(comments_data["nodes"]):
                 continue
 
+            first = comments_data["nodes"][0] if comments_data["nodes"] else {}
+            if not _is_bot_author((first.get("author") or {}).get("login", ""), bot_login):
+                continue
             # Check if any Argus comment in this thread has the replied-to databaseId
             argus_comment_ids = [
                 c["databaseId"] for c in comments_data["nodes"]
@@ -242,10 +245,10 @@ def _handle_reply_to_argus(body, sender):
                 print(f"[Argus] Reply accepted: {thread_path} → "
                       f"{'resolved' if resolved else 'resolve failed'}")
                 emitter.emit(EventType.REPLY_CLASSIFIED, pr_number=pr_number, repo=repo_full,
-                             verdict="ACCEPT", thread_path=thread_path, reason=reason)
+                             verdict="ACCEPT", thread_id=t["id"], thread_path=thread_path, reason=reason)
                 if resolved:
                     emitter.emit(EventType.THREAD_RESOLVED, pr_number=pr_number, repo=repo_full,
-                                 thread_path=thread_path)
+                                 thread_id=t["id"], thread_path=thread_path)
                 else:
                     emitter.emit(EventType.ERROR, pr_number=pr_number, repo=repo_full,
                                  message=f"_resolve_thread failed for {thread_path}",
@@ -283,7 +286,7 @@ def _patch_mention_handler():
     """
     try:
         from pr_agent.servers import github_app as ga_mod
-        from argus_runtime import wrap_review_comment_handler
+        from argus_runtime import check_request, wrap_review_comment_handler
 
         def is_eligible(sender_id, pr_url):
             return ga_mod.get_identity_provider().verify_eligibility(
@@ -299,22 +302,29 @@ def _patch_mention_handler():
                 if sender and "argus-review" in sender.lower():
                     return {}
 
-                # Handle replies to Argus threads (LLM judgment)
-                if body["comment"].get("in_reply_to_id"):
-                    _handle_reply_to_argus(body, sender)
-
+                method = None
+                original_body = body
                 # Rewrite @mentions to PR-Agent commands
                 if should_rewrite_mention(comment_body):
                     rewritten, method = rewrite_mention(comment_body)
                     if rewritten:
                         print(f"[Argus] @mention rewritten ({method}): "
                               f"'{comment_body[:60]}' → '{rewritten[:60]}'")
-                        body["comment"]["body"] = rewritten
+                        body = {**body, "comment": {**body["comment"], "body": rewritten}}
                         _pr_num = body.get("pull_request", {}).get("number")
                         _repo = body.get("repository", {}).get("full_name")
                         emitter.emit(EventType.MENTION_REWRITTEN, pr_number=_pr_num,
                                      repo=_repo, original=comment_body[:60],
                                      rewritten=rewritten[:60], method=method)
+
+                # Explicit commands go through argument validation without a paid reply judgment.
+                if (body["comment"].get("in_reply_to_id")
+                        and isinstance(comment_body, str)
+                        and not comment_body.lstrip().startswith("/")
+                        and method not in ("explicit-trailing-verb", "slash-passthrough")
+                        and not (method == "freeform-ask-fallback" and check_request(rewritten))):
+                    import asyncio
+                    await asyncio.to_thread(_handle_reply_to_argus, original_body, sender)
 
             return await original_handle(body, event, sender, sender_id,
                                          action, log_context, agent)

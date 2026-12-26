@@ -171,3 +171,9 @@ def test_freeform_multiword_question_preserved():
     cmd, method = rewrite_mention("@argus-review is this thread safe under concurrency?")
     assert cmd == "/ask is this thread safe under concurrency?"
     assert method == "freeform-ask-fallback"
+
+
+def test_other_handles_and_email_addresses_are_not_triggers():
+    for text in ("@argus-reviewer review", "@argus-review-team hello", "name@argus-review.example"):
+        assert not should_rewrite_mention(text)
+    assert should_rewrite_mention("Thanks, @Argus-Review[bot] review")

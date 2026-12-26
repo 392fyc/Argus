@@ -46,6 +46,8 @@ def patched(monkeypatch):
     for name in ("publish_persistent_comment", "publish_comment"):
         monkeypatch.setattr(github_provider.GithubProvider, name,
                             github_provider.GithubProvider.__dict__[name])
+    from pr_agent.algo import pr_processing
+    monkeypatch.setattr(pr_processing, "generate_full_patch", pr_processing.generate_full_patch)
     psf.apply_patch()
     return cls
 
@@ -138,3 +140,88 @@ def test_context_gets_a_token_budget_from_max_model_tokens(patched, monkeypatch)
     patched.__init__(reviewer, "https://github.com/acme/widgets/pull/1")
     assert seen["max_tokens"] == int(get_settings().config.max_model_tokens * 0.25)
     assert seen["count"] == 3  # counted with the reviewer's own token encoder
+
+
+@pytest.mark.parametrize("sizes,patterns,expected", [
+    ((60, 30, 30), ("gen/**",), ["gen/v.py", "src/a.py", "src/b.py"]),
+    ((135000, 126000, 30), ("gen/**",), ["src/a.py", "src/b.py"]),
+    ((135000, 126000, 30), (), ["gen/v.py", "src/b.py"]),
+    ((135000, 126000, 30), ("**",), ["gen/v.py", "src/b.py"]),
+    ((12000, 130000, 120000), ("gen/**",), ["src/a.py"]),
+])
+def test_review_budget_priority(patched, monkeypatch, sizes, patterns, expected):
+    import asyncio
+    from pr_agent.algo import pr_processing
+    from pr_agent.algo.types import EDIT_TYPE, FilePatchInfo
+
+    names = ["gen/v.py", "src/a.py", "src/b.py"]
+    files = []
+    for path, size in zip(names, sizes):
+        line = "MARK:" + path + "x" * size
+        files.append(FilePatchInfo("old\n", line + "\n", "@@ -1 +1 @@\n-old\n+" + line,
+                                   path, edit_type=EDIT_TYPE.MODIFIED))
+    ctx = argus_context.ContextResult(config=argus_context.ReviewConfig(skip_paths=patterns))
+    monkeypatch.setattr(argus_context, "load_review_context", lambda *a, **k: ctx)
+    monkeypatch.setattr(pr_processing, "get_max_tokens", lambda _: 80000)
+    monkeypatch.setattr("pr_agent.algo.token_handler.TokenHandler", lambda *_: SimpleNamespace(
+        prompt_tokens=2500, count_tokens=lambda text: len(text) // 3))
+    reviewer = patched("offline")
+    reviewer.git_provider.get_diff_files = lambda: files
+    reviewer.git_provider.get_languages = lambda: {"Python": 100}
+    seen = []
+
+    async def capture(model):
+        seen.append(reviewer.patches_diff)
+        return "review: {}"
+
+    reviewer._get_prediction = capture
+    asyncio.run(reviewer._prepare_prediction("offline"))
+    assert len(seen) == 1
+    assert [n for n in names if "MARK:" + n in seen[0]] == expected
+    if len(expected) == len(names):
+        assert seen[0].index("MARK:gen/v.py") < seen[0].index("MARK:src/a.py")
+    missing = [n for n in names if n not in expected]
+    body = psf.build_review_body_additions([], 0, files, prompt_diff=seen[0])
+    if missing:
+        section = body.split("paths without patch content in the model input")[-1]
+        assert f"{len(missing)} known paths without patch content in the model input" in body
+        for name in names:
+            assert (name in section) == (name in missing)
+    else:
+        assert "without patch content" not in body
+
+
+def test_omission_count_is_not_the_display_limit():
+    paths = [SimpleNamespace(filename=f"p{i}.py") for i in range(44)]
+    body = psf.build_review_body_additions([], 0, paths, prompt_diff="## File: 'p0.py'\n__new hunk__\n1 +ok")
+    assert "43 known paths without patch content in the model input" in body
+    omitted = body.split("without patch content in the model input")[-1]
+    assert "p1.py" in omitted and "p5.py" in omitted and "p6.py" not in omitted
+
+
+def test_header_only_and_deletion_have_no_patch_content():
+    diff = ("## File: 'no-content.py'\n\n## File 'old.py' was deleted\n"
+            "## File: 'valid.py'\n@@ -1 +1 @@\n__new hunk__\n1 +ok\n")
+    body = psf.build_review_body_additions([], 0, ["no-content.py", "valid.py", "old.py"],
+                                            prompt_diff=diff)
+    assert "2 known paths without patch content" in body
+    missing = body.split("without patch content")[-1]
+    assert "no-content.py" in missing and "old.py" in missing and "valid.py" not in missing
+
+
+def test_ambiguous_or_unavailable_file_lists_are_explicit():
+    diff = "## File: 'a.py'\n@@ -1 +1 @@\n__new hunk__\n1 +ok\n"
+    body = psf.build_review_body_additions([], 0, ["a.py", " a.py"], prompt_diff=diff)
+    assert "Ambiguous" in body
+    assert " a.py" in body
+    for broken in (True, False):
+        def files():
+            if broken:
+                raise RuntimeError("unavailable")
+            return [SimpleNamespace(filename=f"f{i}.py") for i in range(105)]
+        extra = psf._review_paths(SimpleNamespace(get_files=files))
+        body = psf.build_review_body_additions([], 0, ["a.py"], extra_filenames=extra, prompt_diff=diff)
+        if broken:
+            assert "full path list unavailable" in body
+        else:
+            assert "105 known paths without patch content" in body

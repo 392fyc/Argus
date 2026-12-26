@@ -370,3 +370,19 @@ def test_load_review_context_applies_the_token_budget(monkeypatch):
     result = ctx.load_review_context(provider(), lambda p: "tok", max_tokens=800,
                                      count_tokens=count_words)
     assert count_words(result.text) <= 800 and result.tokens_capped
+
+
+def test_root_globs_do_not_drop_nested_findings():
+    assert ctx.path_matches_skip("README.md", ["/README.md"])
+    assert not ctx.path_matches_skip("docs/README.md", ["/README.md"])
+    assert not ctx.path_matches_skip("src/a.lock", ["/*.lock"])
+    assert ctx.path_matches_skip("src/a.lock", ["*.lock"])
+
+
+def test_even_the_focus_and_wrapper_must_fit():
+    for paths in ((), ("a.md",)):
+        cfg = ctx.ReviewConfig(focus="word " * 100, context_files=paths, skip_paths=("gen/**",))
+        result = ctx.assemble_within_tokens(cfg, files({"a.md": "words " * 40}), 5, count_words, nonce="n")
+        assert count_words(result.text) <= 5
+        assert result.tokens_capped and not result.included
+        assert result.config.skip_paths == ("gen/**",)

@@ -279,20 +279,52 @@ def build_aggregated_agent_prompt(issues: list) -> str:
     return "\n".join(lines)
 
 
-# Config dotfiles that pr-agent's is_valid_file() drops (their final
-# split('.')[-1] token is in bad_extensions.default), so they never reach
-# diff_files and are omitted from the footer. We re-include them in the
-# '📒 Files reviewed' footer for display. Since Argus #58,
-# argus_context.keep_reviewed_extensions takes 'gitignore' out of that list at
-# startup, so a .gitignore change does reach the model (and diff_files, which
-# keeps it from being listed twice); the other dotfiles here, such as
-# .gitattributes, are still filtered and only shown.
-# Verified: pr-agent v0.34 language_handler.is_valid_file returns
-# filename.split('.')[-1] not in bad_extensions; 'gitignore' is in
-# bad_extensions.default. Refs Argus #27 / Mercury #476 (Line A).
-_FOOTER_REINCLUDE_DOTFILES = frozenset({
-    ".gitignore", ".gitattributes", ".dockerignore", ".editorconfig",
-})
+def _review_paths(provider):
+    """Use GitHub's paginated list collected before PR-Agent filtered the files."""
+    try:
+        return [item.filename for item in provider.get_files()]
+    except Exception:
+        return _PATHS_UNAVAILABLE
+
+
+_PATHS_UNAVAILABLE = object()
+
+
+def _install_diff_priority():
+    """Keep the normal diff intact. Only change PR-Agent's overflow selection."""
+    from functools import wraps
+    from pr_agent.algo import pr_processing
+    from argus_context import path_matches_skip
+
+    select = pr_processing.generate_full_patch
+    if getattr(select, "_argus_priority", False):
+        return
+
+    @wraps(select)
+    def prioritized(convert_hunks_to_line_numbers, file_dict, max_tokens_model,
+                    remaining_files_list_prev, token_handler):
+        def choose(files):
+            return select(convert_hunks_to_line_numbers, files, max_tokens_model,
+                          remaining_files_list_prev, token_handler)
+
+        original = choose(file_dict)
+        patterns = getattr(token_handler, "_argus_skip_paths", ())
+        if not patterns or len(original[3]) == len(file_dict):
+            return original
+        regular = {name: patch for name, patch in file_dict.items()
+                   if not path_matches_skip(name, patterns)}
+        if not regular or len(regular) == len(file_dict):
+            return original
+
+        # Keep PR-Agent's order inside each group. Do not fill gaps with
+        # low-priority files while any ordinary file is still missing.
+        preferred = choose({**regular, **file_dict})
+        if regular.keys() <= set(preferred[3]):
+            return preferred
+        return choose(regular)
+
+    prioritized._argus_priority = True
+    pr_processing.generate_full_patch = prioritized
 
 
 def _runtime_engine_info():
@@ -316,15 +348,14 @@ def _runtime_engine_info():
 
 def build_review_body_additions(findings: list, inline_count: int,
                                 diff_files=None, extra_filenames=None,
-                                dual_section=None, second_model=None, show_models=True) -> str:
+                                dual_section=None, second_model=None, show_models=True,
+                                prompt_diff=None) -> str:
     """Build CodeRabbit-style additions to prepend/append to review body.
 
     Adds: actionable comments count, aggregated AI prompt, review info.
 
-    extra_filenames: optional iterable of filenames that pr-agent filtered out
-    of diff_files (e.g. .gitignore) but were genuinely changed in the PR;
-    merged into the 'Files reviewed' footer for display only. Default None
-    keeps the footer byte-for-byte identical for every existing caller.
+    extra_filenames: provider paths, including files excluded before review.
+    prompt_diff: PR-Agent's numbered diff for the final prediction.
 
     dual_section / second_model: the dual-review comparison block and the
     Claude model (argus_dual.py); None leaves the body as before.
@@ -348,25 +379,12 @@ def build_review_body_additions(findings: list, inline_count: int,
         parts.append("</details>")
         parts.append("")
 
-    # Review info section
-    file_list = []
-    if diff_files:
-        try:
-            file_list = [getattr(f, 'filename', str(f)) for f in diff_files[:30]]
-        except Exception:
-            pass
-    # Re-include config dotfiles pr-agent's is_valid_file() dropped (footer
-    # display only — these were never sent to the model for review). Dedup +
-    # keep the same 30-file cap; appends only, never evicts a reviewed file.
-    if extra_filenames:
-        try:
-            seen = set(file_list)
-            for fn in extra_filenames:
-                if fn and fn not in seen and len(file_list) < 30:
-                    file_list.append(fn)
-                    seen.add(fn)
-        except Exception:
-            pass
+    # Count all known paths before applying the display limit.
+    names = [getattr(item, "filename", item) for item in (diff_files or ())]
+    unavailable = extra_filenames is _PATHS_UNAVAILABLE
+    if not unavailable:
+        names.extend(extra_filenames or ())
+    file_list = list(dict.fromkeys(n for n in names if isinstance(n, str) and n))
 
     if dual_section:
         parts.append(dual_section)
@@ -389,12 +407,40 @@ def build_review_body_additions(findings: list, inline_count: int,
     parts.append("")
     parts.append("</details>")
     parts.append("")
+    if unavailable:
+        parts.append("GitHub full path list unavailable. Only known diff paths are counted.")
+        parts.append("")
     if file_list:
         parts.append("<details>")
-        parts.append(f"<summary>📒 Files reviewed ({len(file_list)})</summary>")
+        parts.append(f"<summary>📒 Changed paths (showing {min(30, len(file_list))} of {len(file_list)} known)</summary>")
         parts.append("")
-        for f in file_list:
+        parts.append("This list does not establish model coverage. Patches may be shortened or omitted.")
+        parts.append("")
+        for f in file_list[:30]:
             parts.append(f"* `{f}`")
+        if isinstance(prompt_diff, str):
+            # PR-Agent may emit a filename alone, with no hunk/no code.
+            lines = set()
+            header = None
+            for line in prompt_diff.splitlines():
+                if line.startswith("## File"):
+                    header = line
+                elif header and line in ("__new hunk__", "__old hunk__"):
+                    lines.add(header)
+            # PR-Agent strips names in headers, so distinct paths can collide.
+            from collections import Counter
+            counts = Counter(n.strip() for n in file_list)
+            ambiguous = [n for n in file_list if counts[n.strip()] > 1 or len(n.splitlines()) != 1]
+            if ambiguous:
+                parts.append(f"Ambiguous patch names, coverage unknown ({len(ambiguous)}, up to 5 shown):")
+                parts.extend(f"* `{n}`" for n in ambiguous[:5])
+            unknown = set(ambiguous)
+            missing = [n for n in file_list if n not in unknown and f"## File: '{n.strip()}'" not in lines]
+            if missing:
+                parts.append("")
+                parts.append(f"{len(missing)} known paths without patch content in the model input (up to 5 shown):")
+                parts.append("")
+                parts.extend(f"* `{f}`" for f in missing[:5])
         parts.append("")
         parts.append("</details>")
         parts.append("")
@@ -443,23 +489,16 @@ def _get_changed_files_lines(auth_h, full_name, pr_number, since_sha=None):
             filepath = f.get("filename", "")
             if not filepath:
                 continue
-            # Parse patch hunks for changed line numbers
-            patch = f.get("patch", "")
-            if not patch:
-                # Whole file changed (binary or rename) — mark all lines
-                changed.add((filepath, None))
-                continue
-            for line in patch.split("\n"):
+            # Context lines and unavailable patches give no evidence of an edit.
+            number = None
+            for line in (f.get("patch") or "").split("\n"):
                 if line.startswith("@@"):
-                    # Parse @@ -a,b +c,d @@ format
-                    try:
-                        plus_part = line.split("+")[1].split("@@")[0].strip()
-                        start = int(plus_part.split(",")[0])
-                        count = int(plus_part.split(",")[1]) if "," in plus_part else 1
-                        for ln in range(start, start + count):
-                            changed.add((filepath, ln))
-                    except (IndexError, ValueError):
-                        pass
+                    match = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+                    number = int(match[1]) if match else None
+                elif number is not None and line.startswith(("+", " ")):
+                    if line.startswith("+"):
+                        changed.add((filepath, number))
+                    number += 1
         return changed
     except Exception as e:
         print(f"[Argus] Changed-files detection failed: {e}")
@@ -940,7 +979,8 @@ def auto_resolve_outdated_threads(provider, pr_number, bot_login="argus-review[b
             authors = [c["author"]["login"] for c in comments["nodes"] if c.get("author")]
 
             # Only touch Argus-authored threads
-            if not any(_is_bot_author(a, bot_login) for a in authors):
+            first = comments["nodes"][0] if comments["nodes"] else {}
+            if not _is_bot_author((first.get("author") or {}).get("login", ""), bot_login):
                 continue
 
             # Skip if we couldn't fetch all comments
@@ -954,10 +994,7 @@ def auto_resolve_outdated_threads(provider, pr_number, bot_login="argus-review[b
 
             # --- Strategy 1: Fix-detection (file+line in latest commit diff) ---
             if not human_authors and changed_lines and thread_path:
-                # Check if the exact line was modified, or if the whole file changed
-                file_touched = (thread_path, thread_line) in changed_lines or \
-                               (thread_path, None) in changed_lines
-                if file_touched:
+                if (thread_path, thread_line) in changed_lines:
                     if _resolve_thread(auth_h, thread_id):
                         resolved_count += 1
                         print(f"[Argus] Fix-detected: {thread_path}:{thread_line} → resolved")
@@ -1536,7 +1573,7 @@ def _fetch_argus_threads(provider, pr_number):
         return None
 
 
-def _filter_prediction(prediction, load_yaml, filter_fn):
+def _filter_prediction(prediction, load_yaml, filter_fn, reviewer=None):
     """Apply ``filter_fn`` to the key issues in PR-Agent's YAML prediction.
 
     Returns (prediction, dropped). The text is returned unchanged (byte for
@@ -1550,10 +1587,12 @@ def _filter_prediction(prediction, load_yaml, filter_fn):
     if not isinstance(review, dict):
         return prediction, []
     findings, valid = _normalize_findings(review.get("key_issues_to_review", _MISSING))
-    if not valid or not findings:
+    if not isinstance(review.get("key_issues_to_review"), list):
         return prediction, []
-    kept, dropped = filter_fn(findings)
-    if not dropped and kept == findings:
+    if reviewer is not None:
+        reviewer._argus_incomplete = not valid
+    kept, dropped = filter_fn(findings) if findings else ([], [])
+    if valid and not dropped and kept == findings:
         return prediction, []
     review["key_issues_to_review"] = kept
     import yaml
@@ -1576,7 +1615,7 @@ def _normalize_findings(raw):
     """Return (findings, valid) for PR-Agent's key_issues_to_review value.
 
     valid is True only for an explicit "no issues" value (empty list, False,
-    or a "no"/"none" string) or a list whose entries are all dicts. A missing
+    or a "no"/"none" string) or a list of dicts with well-typed text fields. A missing
     or blank (null) key may come from truncated output and is not valid. A missing
     key or any other shape is treated as unparsed so it can never approve.
     """
@@ -1589,7 +1628,9 @@ def _normalize_findings(raw):
     if isinstance(raw, str):
         return [], raw.strip().lower() in _NO_FINDINGS_STRINGS
     if isinstance(raw, list):
-        findings = [f for f in raw if isinstance(f, dict)]
+        text_keys = ("relevant_file", "issue_header", "issue_content")
+        findings = [f for f in raw if isinstance(f, dict)
+                    and all(isinstance(f.get(key, ""), str) for key in text_keys)]
         return findings, len(findings) == len(raw)
     return [], False
 
@@ -1931,10 +1972,12 @@ def apply_patch():
                     self.git_provider.pr, self.vars,
                     get_settings().pr_review_prompt.system,
                     get_settings().pr_review_prompt.user)
+                self.token_handler._argus_skip_paths = ctx.config.skip_paths
             except Exception as e:
                 print(f"[Argus] Project context not applied: {e}")
 
         pr_reviewer.PRReviewer.__init__ = patched_init
+        _install_diff_priority()
 
         # (3) Filters on the parsed findings, before PR-Agent renders them.
         original_prepare = pr_reviewer.PRReviewer._prepare_pr_review
@@ -1987,7 +2030,7 @@ def apply_patch():
                     return kept, dropped
 
                 self.prediction, dropped = _filter_prediction(
-                    self.prediction, load_yaml, apply_filters)
+                    self.prediction, load_yaml, apply_filters, reviewer=self)
                 if dual is not None and dual.get("cross_state"):
                     from argus_dual import filter_cross_extras
                     dropped = dropped + filter_cross_extras(dual, lambda items: filter_findings(
@@ -2184,6 +2227,8 @@ def apply_patch():
                     if data and 'review' in data:
                         raw_findings = data['review'].get('key_issues_to_review', _MISSING)
                         findings, findings_valid = _normalize_findings(raw_findings)
+                        if getattr(self, "_argus_incomplete", False) or (dual and dual.get("partial_lines")):
+                            findings_valid = False
                         # A clean review also needs an explicit "no security
                         # concerns"; otherwise approval stays withheld.
                         if _security_review_required():
@@ -2330,40 +2375,7 @@ def apply_patch():
             elif cross and (dual["confirmed_body"] or dual.get("cut")):
                 reason = "已核验的问题见审查正文和行内意见。"
 
-            # Collect config dotfiles pr-agent filtered out of diff_files
-            # (e.g. .gitignore — its split('.')[-1] token is in
-            # bad_extensions.default) so the footer can re-include them. Fully
-            # guarded: on any failure footer_extra stays [] and the footer is
-            # unchanged. Display only; .gitignore itself is no longer filtered
-            # (Argus #58), so it is already in diff_files and is not added here.
-            footer_extra = []
-            try:
-                token_ff = _get_github_token(self.git_provider)
-                if token_ff and pr_number:
-                    repo_ff = self.git_provider.repo
-                    fn_ff = repo_ff.full_name if hasattr(repo_ff, 'full_name') else str(repo_ff)
-                    diff_names = set()
-                    if diff_files:
-                        for _df in diff_files:
-                            _n = getattr(_df, 'filename', None)
-                            if _n:
-                                diff_names.add(_n)
-                    import requests as _req_ff
-                    auth_ff = {"Authorization": f"Bearer {token_ff}",
-                               "Accept": "application/vnd.github+json"}
-                    r_ff = _req_ff.get(
-                        f"https://api.github.com/repos/{fn_ff}/pulls/{pr_number}/files",
-                        headers=auth_ff, params={"per_page": 100}, timeout=15)
-                    if r_ff.status_code == 200:
-                        for _f in r_ff.json():
-                            _name = _f.get("filename", "")
-                            _base = _name.rsplit("/", 1)[-1]
-                            if (_base in _FOOTER_REINCLUDE_DOTFILES
-                                    and _name not in diff_names):
-                                footer_extra.append(_name)
-            except Exception as e:
-                footer_extra = []  # strict: any failure -> footer byte-for-byte unchanged
-                print(f"[Argus] Footer dotfile re-include failed (non-fatal): {e}")
+            footer_extra = _review_paths(self.git_provider)
 
             # Build enhanced review body (CodeRabbit-style)
             dual_section = second_model = None
@@ -2385,7 +2397,8 @@ def apply_patch():
             body_additions = build_review_body_additions(
                 findings, len(inline_comments), diff_files,
                 extra_filenames=footer_extra,
-                dual_section=dual_section, second_model=second_model, show_models=not cross)
+                dual_section=dual_section, second_model=second_model, show_models=not cross,
+                prompt_diff=getattr(self, "patches_diff", None))
 
             # Strip PR Reviewer Guide from repeat reviews (iteration >= 2: Argus has
             # already posted a review on this PR). This is about not repeating the

@@ -183,7 +183,7 @@ def path_matches_skip(path: str, patterns) -> bool:
         pat = pattern.lstrip("/")
         if pat.endswith("/"):
             pat += "**"
-        target = path if "/" in pat else path.rsplit("/", 1)[-1]
+        target = path if "/" in pattern else path.rsplit("/", 1)[-1]
         if _glob_to_regex(pat).match(target):
             return True
     return False
@@ -287,8 +287,10 @@ def assemble_within_tokens(config: ReviewConfig, fetch_file, max_tokens, count_t
         config = ReviewConfig(config.focus, config.context_files, limit, config.skip_paths)
         result = assemble_context(config, cached, nonce)
         result.tokens_capped = True
-    else:
-        print("[Argus Context] context still over the token budget after trimming")
+    if result.text and count_tokens(result.text) > max_tokens:
+        print("[Argus Context] omitted context that could not fit the token budget")
+        return ContextResult(config=config, tokens_capped=True,
+                             skipped=[(p, "token budget") for p in config.context_files])
     if result.tokens_capped:
         print(f"[Argus Context] context cut to fit {max_tokens} tokens "
               f"({result.chars_used} characters kept)")

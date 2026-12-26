@@ -272,3 +272,67 @@ def test_no_code_path_names_a_blocking_event():
     code = re.sub(r'"""[\s\S]*?"""|#[^\n]*', "", src)
     assert "REQUEST_CHANGES" not in code
     assert "APPROVE" not in code
+
+
+def test_auto_resolution_requires_changed_lines_and_bot_ownership(monkeypatch):
+    from types import SimpleNamespace as NS
+    import requests
+
+    def response(value):
+        return NS(status_code=200, json=lambda: value)
+
+    # U+2028 and the form feed are text inside line 2, not line breaks.
+    files = [{"filename": "app.py", "patch": "@@ -2,3 +2,3 @@\n be\u2028 fo\f re\n-old\n+new\n after"},
+             {"filename": "unknown.py"}]
+    def get(url, **kwargs):
+        if url.endswith("/reviews"):
+            return response([])
+        if url.endswith("/commits"):
+            return response([{"sha": "old"}, {"sha": "new"}])
+        return response({"files": files})
+
+    def thread(name, line, authors, outdated=False):
+        nodes = [{"author": {"login": a}, "body": ""} for a in authors]
+        return {"id": name, "path": "app.py", "line": line, "isResolved": False,
+                "comments": {"nodes": nodes, "totalCount": len(nodes)}, "isOutdated": outdated}
+
+    bot = "argus-review[bot]"
+    nodes = [thread("neighbor", 2, [bot]), thread("edited", 3, [bot]),
+             thread("human", 4, ["owner", bot], True), thread("old", 5, [bot], True)]
+    pr = {"reviewThreads": {"nodes": nodes}}
+    result = response({"data": {"repository": {"pullRequest": pr}}})
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(requests, "post", lambda *a, **k: result)
+    monkeypatch.setattr(psf, "_get_github_token", lambda _: "stub")
+    resolved = []
+    monkeypatch.setattr(psf, "_resolve_thread", lambda _, key: resolved.append(key) or True)
+    psf.auto_resolve_outdated_threads(NS(repo="org/repo"), 1)
+    assert resolved == ["edited", "old"]
+    assert psf._get_changed_files_lines({}, "org/repo", 1) == {("app.py", 3)}
+
+
+def test_reply_to_a_bot_in_a_human_thread_is_not_judged(monkeypatch):
+    import ast
+    from types import SimpleNamespace as NS
+    import requests
+
+    tree = ast.parse((REPO_ROOT / "entrypoint-guard.py").read_text(encoding="utf8"))
+    tree.body = [node for node in tree.body if getattr(node, "name", "") == "_handle_reply_to_argus"]
+    from unittest.mock import Mock
+    namespace = {"emitter": Mock(), "EventType": Mock()}
+    exec(compile(tree, "entrypoint-guard.py", "exec"), namespace)
+    calls = []
+    monkeypatch.setattr(psf, "_get_app_installation_token", lambda: "stub")
+    monkeypatch.setattr(psf, "_judge_reply_with_llm", lambda *args: calls.append(args) or ("ACCEPT", "ok"))
+    monkeypatch.setattr(psf, "_reply_to_thread", lambda *args: None)
+    monkeypatch.setattr(psf, "_resolve_thread", lambda *args: True)
+    monkeypatch.setattr(requests, "post", lambda *a, **k: NS(status_code=200, json=lambda: response))
+    for author in ("owner", "argus-review"):
+        comments = [{"author": {"login": author}, "databaseId": 1, "body": "note"},
+                    {"author": {"login": "argus-review"}, "databaseId": 2, "body": "more"}]
+        thread = {"id": "thread", "isResolved": False, "comments": {"nodes": comments, "totalCount": 2}}
+        pr = {"reviewThreads": {"nodes": [thread]}}
+        response = {"data": {"repository": {"pullRequest": pr}}}
+        namespace["_handle_reply_to_argus"]({"pull_request": {"number": 7},
+            "repository": {"full_name": "org/repo"}, "comment": {"in_reply_to_id": 2, "body": "ok"}}, "x")
+    assert calls == [("note", "ok")]

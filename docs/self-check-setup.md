@@ -157,7 +157,11 @@ frequency automatically.
 |-------------|-----------|-----------------|
 | No issues filed | 0 | `interval += 1 day` (max 7) |
 | Issues filed | 2 | reset to 3 days |
-| Error | other | unchanged |
+| Error, including an Issue that could not be filed | other | unchanged; the next daily run tries again |
+
+**Window:** a run looks back at least `SELF_CHECK_DAYS` days (default 3), and always
+to the date of the last successful run. A longer interval or a missed run therefore
+leaves no gap.
 
 **Progression example** (all quiet runs):
 
@@ -205,6 +209,8 @@ Every auto-filed Issue:
 - Title: `[self-check] <emoji> <description> — sig:<signature>`
 - Labels: `source:self-check`, `type:bug` or `type:analysis`, `priority:p0–p2`
 - Body: observed evidence (facts) + UNVERIFIED hypothesis + suggested next step
+- The Issue is public. Its evidence gives counts, never samples: error texts, account
+  names and paths stay on the host, in the self-check log and the events file.
 
 ---
 
