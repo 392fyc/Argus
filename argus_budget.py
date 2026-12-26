@@ -496,32 +496,37 @@ class BudgetLedger:
                 os.fsync(fh.fileno())
             os.replace(tmp, self.path)
             self._last_period = state.period_start
+            self._pending = self._degraded = None  # _current() put it into the state
         finally:
             with contextlib.suppress(OSError):
                 os.remove(tmp)
 
-    def _current(self):
-        """Load the state for the current period (rolling over if needed).
+    def _unwritten(self, start):
+        """What this worker still has to write, or a fresh state when the clock says that period is over."""
+        if self._pending and self._pending.period_start >= start:
+            return self._pending
+        return self._fresh_state(start)
 
-        Returns (state, changed): changed means the in-memory state differs
-        from what is on disk and should be saved. Raises _LedgerCorrupt.
+    def _current(self, now=None):
+        """The state in effect: the one on disk plus what this worker still has to write.
+
+        Returns (state, changed): changed means it differs from what is on
+        disk and should be saved. Raises _LedgerCorrupt.
         """
-        now = self._clock()
-        start, _ = period_bounds(now, self.config)
-        if self._pending:
-            # Like a stored period, that of an amount still to be written survives a clock that steps back.
-            start = max(start, self._pending.period_start)
+        start, _ = period_bounds(now or self._clock(), self.config)
         state = self._read()
         if state is not None:
             self._last_period = state.period_start
-        if state is None:
-            return self._fresh_state(start), True
-        if state.period_start.astimezone(timezone.utc) < start.astimezone(timezone.utc):
+        unwritten = self._unwritten(start)
+        changed = unwritten is self._pending
+        # A stored or unwritten period newer than the clock stays in effect
+        # (a clock that stepped backwards must not reopen a spent budget).
+        if state is None or state.period_start < unwritten.period_start:
             # A new period began: spending, the used-up flag and the notice all reset.
-            return self._fresh_state(start), True
-        # A stored period that is not older than the current one is kept as it
-        # is (a clock that stepped backwards must not reopen a spent budget).
-        return state, False
+            state, changed = self._fresh_state(unwritten.period_start), True
+        state.spent_usd += unwritten.spent_usd
+        state.exhausted |= unwritten.exhausted
+        return state, changed
 
     def _is_spent(self, state):
         cap = self.config.monthly_usd
@@ -543,8 +548,8 @@ class BudgetLedger:
                 except _LedgerCorrupt as e:
                     raise BudgetExhausted(f"budget ledger {self.path} is unusable: {e}",
                                           next_reset=self.next_reset())
-                if changed or self._degraded or self._pending:
-                    self._flush(state)
+                if changed or self._degraded:
+                    self._write(state)
                 if self._is_spent(state):
                     # The reason can reach a public PR comment: no amounts in it (Argus #65).
                     if self.config.monthly_usd is None:
@@ -568,33 +573,22 @@ class BudgetLedger:
         except BudgetExhausted:
             return True
 
-    def _flush(self, state):
-        """Under both locks, apply this worker's pending delta to the latest disk state once."""
-        if self._pending and self._pending.period_start >= state.period_start:
-            state.spent_usd += self._pending.spent_usd
-            state.exhausted |= self._pending.exhausted
-        self._write(state)
-        self._pending = self._degraded = None
-
     def _record(self, usd=0.0, exhausted=False):
-        usd, state = max(float(usd), 0.0), None
+        usd, now = max(float(usd), 0.0), None
         with self._thread_lock:
             try:
                 with self._locked():
-                    state, _ = self._current()
+                    now = self._clock()  # one reading decides the period, also when the file fails
+                    state, _ = self._current(now)
                     state.spent_usd += usd
                     state.exhausted |= exhausted
-                    self._flush(state)
+                    self._write(state)
                     return state.spent_usd
             except (_LedgerCorrupt, OSError, TimeoutError) as e:
                 print(f"[Argus Budget] ledger update pending: {e}")
-                if state:
-                    start = state.period_start  # only the write failed
-                else:
-                    start, _ = period_bounds(self._clock(), self.config)
-                    start = max(start, self._last_period or start)
-                if self._pending is None or self._pending.period_start < start:
-                    self._pending = self._fresh_state(start)
+                start, _ = period_bounds(now or self._clock(), self.config)
+                self._pending = self._unwritten(start)
+                self._pending.period_start = max(self._pending.period_start, self._last_period or start)
                 self._pending.spent_usd += usd
                 self._pending.exhausted |= exhausted
                 return None

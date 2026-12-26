@@ -14,6 +14,7 @@ fired and the PR stalled in a nit-loop (Argus #23 / Mercury PR #253).
 """
 
 import re
+from itertools import takewhile
 
 # Matches @argus-review or @argus-review[bot], plus any trailing whitespace.
 BOT_MENTION_RE = re.compile(
@@ -38,11 +39,8 @@ _SLASH_COMMANDS = {
     "settings", "similar_issue", "update_changelog",
 }
 
-# Those that take free text: what follows them, on any line, belongs to the command.
+# Those that take free text: all text after them belongs to the command.
 _TEXT_COMMANDS = {"answer", "ask", "ask_line", "ask_question", "help"}
-
-# Below any other command, only a line of options such as --config.ai_timeout=600 belongs to it.
-_OPTIONS_RE = re.compile(r"\s*--?\w\S*(?:\s+--?\w\S*)*\s*")
 
 
 def should_rewrite_mention(body: str) -> bool:
@@ -68,17 +66,21 @@ def slash_command(body) -> str:
     return name if first.startswith("/") and name in _SLASH_COMMANDS else ""
 
 
+def _only_options(line: str) -> bool:
+    """True for a blank line and one that holds only options such as --config.ai_timeout=600."""
+    return all(re.match(r"--?\w", word) for word in line.split())
+
+
 def command_alone(request: str) -> str:
-    """A request without what is written below the command, such as the answer to a finding."""
-    if slash_command(request) in _TEXT_COMMANDS:
-        return request
-    first, *rest = (line.strip() for line in request.strip().split("\n"))
-    return "\n".join([first, *filter(_OPTIONS_RE.fullmatch, rest)])
+    """The command a text starts with, without the answer to a finding written below it."""
+    lines = request.strip().split("\n")
+    if slash_command(request) not in _TEXT_COMMANDS:
+        lines = lines[:1] + list(takewhile(_only_options, lines[1:]))
+    return "\n".join(lines).strip()
 
 
-def _says_nothing(text: str) -> bool:
-    return all(not line.strip() or QUOTE_PREFIX_RE.match(line) or _OPTIONS_RE.fullmatch(line)
-               for line in text.split("\n"))
+def _only_quotes(text: str) -> bool:
+    return all(not line.strip() or QUOTE_PREFIX_RE.match(line) for line in text.split("\n"))
 
 
 def only_command(body) -> bool:
@@ -91,15 +93,12 @@ def only_command(body) -> bool:
         return False
     text = body.strip()
     if should_rewrite_mention(body):
-        found = _last_command_mention(body)
-        if found:
-            position, request = found
-            return _says_nothing(_COMMAND_MENTION_RE.sub("", body[:position])) and only_command(request)
+        if rewrite_mention(body)[1] == "explicit-trailing-verb":
+            return _only_quotes(_COMMAND_MENTION_RE.sub("", body))
         text = BOT_MENTION_RE.sub("", body).strip()
     if text.startswith("> ![image]") and "/ask" in text:
         return True  # PR-Agent's form for a question about an image
-    command = slash_command(text)
-    return command in _TEXT_COMMANDS or (command != "" and _says_nothing(text.partition("\n")[2]))
+    return slash_command(text) != "" and _only_quotes(text[len(command_alone(text)):])
 
 
 def _line_containing(body: str, pos: int) -> str:
@@ -111,20 +110,6 @@ def _line_containing(body: str, pos: int) -> str:
     return body[start:end]
 
 
-def _last_command_mention(body: str):
-    """(position, command with all the text after it) of the last mention that gives one, or None."""
-    found = None
-    for m in BOT_MENTION_RE.finditer(body):
-        if QUOTE_PREFIX_RE.match(_line_containing(body, m.start())):
-            continue  # mention inside a quote is context, not a trigger
-        rest = body[m.end():]
-        first = (rest.split(maxsplit=1) or [""])[0]
-        verb = first.lstrip("/").lower()
-        if verb in PR_AGENT_COMMANDS:
-            found = m.start(), f"/{verb}{rest[len(first):]}"
-    return found
-
-
 def rewrite_mention(body: str):
     """Rewrite @argus-review mentions to a PR-Agent slash command.
 
@@ -133,8 +118,7 @@ def rewrite_mention(body: str):
 
       - ``explicit-trailing-verb``: a known command verb (review/ask/...) directly
         followed a non-quoted mention; the LAST such mention wins (trailing
-        trigger). Preceding body is treated as context, not a question. The lines
-        below belong to a question; any other command takes only options from them.
+        trigger). Preceding body is treated as context, not a question.
       - ``slash-passthrough``: the body (minus mentions) already starts with a
         slash command.
       - ``freeform-ask-fallback``: no explicit command verb → treat the whole
@@ -150,9 +134,22 @@ def rewrite_mention(body: str):
     """
     if not isinstance(body, str) or not body:
         return ("", "empty")
-    found = _last_command_mention(body)
-    if found:
-        return (command_alone(found[1]).strip(), "explicit-trailing-verb")
+    explicit = None  # (verb, args) from the LAST non-quoted command mention
+    for m in BOT_MENTION_RE.finditer(body):
+        if QUOTE_PREFIX_RE.match(_line_containing(body, m.start())):
+            continue  # mention inside a quote is context, not a trigger
+        rest_of_line = body[m.end():].split('\n', 1)[0].strip()
+        if not rest_of_line:
+            continue
+        first = rest_of_line.split()[0]
+        verb = first.lstrip('/').lower()
+        if verb in PR_AGENT_COMMANDS:
+            args = rest_of_line[len(first):].strip()
+            explicit = (verb, args)
+
+    if explicit:
+        verb, args = explicit
+        return (f"/{verb} {args}".rstrip(), "explicit-trailing-verb")
 
     cleaned = BOT_MENTION_RE.sub("", body).strip()
     if not cleaned:

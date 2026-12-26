@@ -187,7 +187,7 @@ The model settings live in `configuration.toml` and change through a pull reques
 
 - `--config.ai_timeout`: whole seconds from 60 to `[argus_review] max_ai_timeout` (900).
 - `--config.reasoning_effort`: one of `[argus_review] reasoning_efforts` (`low`, `medium`, `high`).
-- Options may also stand on the lines below the command. Other text there is not part of the command: in the thread of a finding, Argus judges it as a reply and still runs the command. Below a question (`ask`, `help`), all text belongs to the question.
+- In the thread of a finding, one comment can hold a command and an answer: `/review` or `@argus-review review` with the answer below it, or `@argus-review review` with the answer above it. Argus judges the answer and runs the command without it. All text after `/ask` belongs to the question.
 - Any other `--x=y` argument (another model, a different budget, other prompt settings) stops the command before a setting is applied or the model is called, and the PR gets one note saying why. Arguments without `=`, such as `-i`, are unaffected, and so are the location arguments PR-Agent itself adds to a question asked on a code line (`/ask_line --line_start=... --file_name=...`). This includes the text of a question: PR-Agent would apply a `--x=y` written in `@argus-review why does --config.model=x fail?` as a setting, so such a question is refused too; write it without the leading `--`.
 - The usual case is a review that timed out on a large pull request: rerun it with a longer timeout or a lower reasoning effort. The failure note suggests both.
 

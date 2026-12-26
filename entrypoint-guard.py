@@ -318,17 +318,17 @@ def _patch_mention_handler():
                                      repo=_repo, original=comment_body[:60],
                                      rewritten=rewritten[:60], method=method)
 
-                request = rewritten if method else comment_body
-                runs = slash_command(request)
-                if runs:
-                    request = command_alone(request)
-                    body = {**body, "comment": {**body["comment"], "body": request}}
-                # Neither a command nor a request that will be refused gets a paid reply judgment.
                 if (body["comment"].get("in_reply_to_id")
-                        and isinstance(comment_body, str) and not only_command(comment_body)
-                        and not (runs and check_request(request))):
-                    import asyncio
-                    await asyncio.to_thread(_handle_reply_to_argus, original_body, sender)
+                        and isinstance(comment_body, str) and not only_command(comment_body)):
+                    # The reply may answer a finding. A command in it runs without that answer.
+                    request = command_alone(rewritten if method else comment_body)
+                    runs = slash_command(request)
+                    if runs:
+                        body = {**body, "comment": {**body["comment"], "body": request}}
+                    # Next to a command that will be refused, it is judged before the next review.
+                    if not (runs and check_request(request)):
+                        import asyncio
+                        await asyncio.to_thread(_handle_reply_to_argus, original_body, sender)
                     if not runs:
                         return {}  # it holds no request, even if it starts with a path such as /health
 

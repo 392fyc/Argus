@@ -1150,6 +1150,24 @@ def test_the_clock_under_the_lock_decides_the_period(ledger, clock, monkeypatch,
     assert ledger.is_exhausted() == (spent > 10)
 
 
+@pytest.mark.parametrize("failure", ["_read", "_write"])
+def test_a_failed_charge_keeps_the_period_read_under_the_lock(ledger, clock, monkeypatch, failure):
+    ledger.record_cost(4)
+    clock.now = at(2026, 12, 15)
+
+    def busy(*_):
+        clock.now = at(2026, 12, 14, 23, 59, 59)   # steps back while the file is in use
+        raise OSError("busy")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, failure, busy)
+        ledger.record_cost(3)
+    ledger.record_cost(8)
+    clock.now = at(2026, 12, 15)
+    assert ledger.snapshot()[0] == 11
+    assert ledger.is_exhausted()
+
+
 def test_charge_after_clock_step_back(ledger, clock):
     ledger.record_cost(9)
     clock.now = at(2026, 11, 1)
