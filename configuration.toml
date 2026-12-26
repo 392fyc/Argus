@@ -44,11 +44,11 @@ response_language="zh-CN" # Language locales code for PR responses in ISO 3166 a
 # "missing keyword" (PR #475).
 max_description_tokens = 3000
 max_commits_tokens = 500
-# Argus #49: 80,000 tokens leave room for project rules and changes across the PR.
+# Argus #95: 160,000 tokens leave room for project rules and changes across the PR.
 # If the extended diff does not fit, PR-Agent 0.38.0 retries without extra
 # context lines and skips whole file patches that still do not fit.
 # large_patch_policy does not control /review.
-max_model_tokens = 80000 # Limits the maximum number of tokens that can be used by any model, regardless of the model's default capabilities.
+max_model_tokens = 160000 # Limits the maximum number of tokens that can be used by any model, regardless of the model's default capabilities.
 custom_model_max_tokens=272000 # for models not in the default list
 model_token_count_estimate_factor=0.3 # factor to increase the token count estimate, in order to reduce likelihood of model failure due to too many tokens - applicable only when requesting an accurate estimate.
 # patch extension logic
