@@ -110,6 +110,57 @@ def test_skip_paths_drop_matching_findings_only():
 
 # ── repeated findings ─────────────────────────────────────────────
 
+def test_repeat_in_chinese_needs_matching_content_on_the_same_path():
+    old = finding(content="断开网络以后仍然保存下载结果，导致空白图片覆盖用户已有的头像。")
+    new = finding(content="断开网络以后仍然保存下载结果，空白图片会覆盖用户已有的头像。")
+    thread = thread_for(old, replied=True)
+    assert psf.filter_findings([new], threads=[thread]) == ([], [(new, "repeats a closed thread")])
+    assert not psf.finding_matches_thread(dict(new, relevant_file="src/other.py"), thread)
+    assert not psf.finding_matches_thread(new, thread_for(finding(content="只检查了头像大小。")))
+    short = finding(content="请补充回归测试。")
+    assert not psf.finding_matches_thread(short, thread_for(short))
+
+
+def test_shared_identifiers_are_not_enough_for_different_chinese_problems():
+    old = finding(content="loader cache avatar 在退出登录时未清除本地头像，重新登录后可能显示其他人的图片。")
+    new = finding(content="loader cache avatar 在离线期间会不断请求同一个地址，持续占用带宽。")
+    assert not psf.finding_matches_thread(new, thread_for(old))
+    assert psf._tokenize_for_match("头像下载失败") == set()  # top-level reply matching
+
+
+def test_chinese_repeat_shares_two_fifths_of_the_shorter_text():
+    common = "读取超时以后仍然删除原始图片"  # 13 pairs of characters
+    old = finding(content=common + "，需要等到服务端确认接收后才能清理。")
+    assert psf.finding_matches_thread(finding(content=common + "，上传中断时客户无法恢复照片。"), thread_for(old))
+    longer = finding(content=common + "，上传中断时客户无法恢复照片，建议改成先核对校验结果再决定是否清空目录。")
+    old = finding(content=old["issue_content"] + "否则网络恢复之前关闭程序会让相册永久缺少内容。")
+    assert not psf.finding_matches_thread(longer, thread_for(old))
+
+
+def test_different_identifiers_can_distinguish_the_same_chinese_template():
+    text = "预览模式没有关闭上传通道导致已经放弃的草稿会被自动发布"
+    thread = thread_for(finding(content="video " + text))
+    assert psf.finding_matches_thread(finding(content="video " + text), thread)
+    assert not psf.finding_matches_thread(finding(content="audio " + text), thread)
+
+
+def test_chinese_repeat_cannot_pool_two_descriptions_or_the_agent_prompt():
+    left = "轮询任务未停止"
+    right = "关闭窗口会报错"
+    new = finding(content=left + "，" + right)
+    thread = thread_for(finding(content=left + "\n\nClaude 的描述：" + right))
+    thread["first_bot_body"] += new["issue_content"]
+    assert not psf.finding_matches_thread(new, thread)
+    agreed = finding(content=left + "\n\nClaude 的描述：" + new["issue_content"])
+    assert psf.finding_matches_thread(new, thread_for(agreed))
+
+
+def test_a_few_chinese_characters_do_not_change_the_rule_for_english():
+    old = finding(content="The 保存 button stays disabled when the avatar upload hits a timeout.")
+    new = finding(content="After an avatar upload timeout the 保存 button is still disabled.")
+    assert psf.finding_matches_thread(new, thread_for(old))
+
+
 def test_rephrased_finding_matches_its_thread():
     original = finding()
     again = finding(content="Retry loop does not stop when the token refresh gives 401; "

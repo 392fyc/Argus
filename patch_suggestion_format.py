@@ -302,16 +302,23 @@ def _install_diff_priority():
     if getattr(select, "_argus_priority", False):
         return
 
-    def note(token_handler, names, patches):
-        # The text of the whole diff cannot tell: a name or a line of code can look like another file's patch.
-        token_handler._argus_sent = None if len(names) != len(patches) else {
-            name for name, patch in zip(names, patches)
-            if re.search(r"^__(new|old) hunk__$", patch.replace(name.strip(), "", 1), re.M)}
+    def note(token_handler, get_parts):
+        # Reporting coverage must never discard a diff that PR-Agent already built.
+        try:
+            token_handler._argus_sent = None
+            names, patches = get_parts()
+            if len(names) == len(patches):
+                token_handler._argus_sent = {
+                    name for name, patch in zip(names, patches)
+                    if re.search(r"^__(new|old) hunk__$", patch.replace(name.strip(), "", 1), re.M)}
+        except Exception as exc:
+            print(f"[Argus] Could not record files sent: {type(exc).__name__}")
 
     @wraps(extend)
     def extended(pr_languages, token_handler, *args, **kwargs):
         result = extend(pr_languages, token_handler, *args, **kwargs)
-        note(token_handler, [f.filename for lang in pr_languages for f in lang["files"] if f.patch], result[0])
+        note(token_handler, lambda: ([f.filename for lang in pr_languages for f in lang["files"] if f.patch],
+                                     result[0]))
         return result
 
     @wraps(select)
@@ -320,7 +327,7 @@ def _install_diff_priority():
         def choose(files):
             result = select(convert_hunks_to_line_numbers, files, max_tokens_model,
                             remaining_files_list_prev, token_handler)
-            note(token_handler, result[3], result[1])
+            note(token_handler, lambda: (result[3], result[1]))
             return result
 
         original = choose(file_dict)
@@ -1352,7 +1359,12 @@ def _thread_tokens(thread):
     return header_tokens - _GENERIC_MATCH_WORDS
 
 
-def finding_matches_thread(issue, thread, min_overlap=3, min_ratio=0.4):
+def _han_pairs(text):
+    """Adjacent pairs of Han characters: Chinese has no spaces between its words."""
+    return set(re.findall(r"(?=([\u4e00-\u9fff]{2}))", str(text or "")))
+
+
+def finding_matches_thread(issue, thread, min_overlap=3, min_ratio=0.4, min_han_pairs=12):
     """True when a new finding is the same complaint as an existing Argus thread.
 
     Conservative on purpose: the finding must be on the thread's file AND share
@@ -1360,22 +1372,34 @@ def finding_matches_thread(issue, thread, min_overlap=3, min_ratio=0.4):
     ``min_ratio`` of the shorter text. Two different findings in one file differ
     in their words, so they do not match. Reuses the tokenizer and thread key
     extraction that the top-level-reply matching already relies on.
+
+    That tokenizer drops Chinese characters, so two Chinese texts are compared by
+    ``min_han_pairs`` shared pairs of characters instead (Argus #93). Function names
+    and the like can still tell them apart: texts that share none do not match.
     """
     path = _norm_path(issue.get("relevant_file"))
     if not path or path != _norm_path(thread.get("path")):
         return False
-    a = _finding_tokens(issue)
+    a, b = _finding_tokens(issue), _thread_tokens(thread)
+    signal = (thread.get("first_bot_body") or "").partition("<details>")[0]
+    in_path = _han_pairs(path)
+    han = _han_pairs(issue.get("issue_content")) - in_path
+    if min(len(han), len(_han_pairs(signal) - in_path)) >= min_han_pairs:
+        if a and b and not a & b:
+            return False
+        a, min_overlap = han, min_han_pairs
+        parts = [_han_pairs(part) - in_path for part in _OTHER_LINE_DESCRIPTION.split(signal)]
+        b = set().union(*parts)
+    else:
+        parts = _thread_token_parts(thread)
 
     def close(b):
         overlap = len(a & b) if a and b else 0
         return overlap >= min_overlap and overlap / min(len(a), len(b)) >= min_ratio
 
-    if not close(_thread_tokens(thread)):
-        return False
     # An agreed dual-review thread holds two descriptions: one of them must match
     # on its own too. This only ever narrows the rule above, never widens it.
-    parts = _thread_token_parts(thread)
-    return len(parts) == 1 or any(close(b) for b in parts)
+    return close(b) and any(close(part) for part in parts)
 
 
 # Where an agreed dual-review finding appends the other line's description

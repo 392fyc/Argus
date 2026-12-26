@@ -48,9 +48,28 @@ def patched(monkeypatch):
         monkeypatch.setattr(github_provider.GithubProvider, name,
                             github_provider.GithubProvider.__dict__[name])
     from pr_agent.algo import pr_processing
-    monkeypatch.setattr(pr_processing, "generate_full_patch", pr_processing.generate_full_patch)
+    for name in ("generate_full_patch", "pr_generate_extended_diff"):
+        monkeypatch.setattr(pr_processing, name, getattr(pr_processing, name))
     psf.apply_patch()
     return cls
+
+
+@pytest.mark.parametrize("extended_diff", [True, False])
+def test_file_tracking_failure_preserves_the_generated_diff(monkeypatch, extended_diff):
+    from pr_agent.algo import pr_processing
+
+    # Opaque metadata must not discard a usable diff or leave a stale file list.
+    full = ("usable diff", [None], [], ["a.py"])
+    extended = (["usable patch"], 1, {})
+    monkeypatch.setattr(pr_processing, "generate_full_patch", lambda *args: full)
+    monkeypatch.setattr(pr_processing, "pr_generate_extended_diff", lambda *args: extended)
+    psf._install_diff_priority()
+    handler = SimpleNamespace(_argus_sent={"stale"})
+    if extended_diff:
+        assert pr_processing.pr_generate_extended_diff([{}], handler) is extended
+    else:
+        assert pr_processing.generate_full_patch(True, {}, 100, [], handler) is full
+    assert handler._argus_sent is None
 
 
 def test_dash_i_is_ignored_so_every_review_covers_the_whole_pr(patched):

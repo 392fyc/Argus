@@ -365,7 +365,7 @@ def test_failed_filing_never_reports_success(monkeypatch, outcomes):
     assert exited.value.code == 1
 
 
-def run_scheduler(tmp_path, state, elapsed=4, **extra):
+def run_scheduler(tmp_path, state, elapsed=4, before="", **extra):
     """Run the real script ``elapsed`` days after 2026-01-01, with a stand-in for the analysis."""
     import os
     import shutil
@@ -376,7 +376,7 @@ def run_scheduler(tmp_path, state, elapsed=4, **extra):
     script = root / "scripts/run_self_check.sh"
     (tmp_path / "events").write_text("{}", encoding="utf8")
     (tmp_path / "state").write_text(state)
-    command = """
+    command = before + """
     date() {
       case "$1" in
         +%s) echo "$NOW" ;;
@@ -401,6 +401,23 @@ def run_scheduler(tmp_path, state, elapsed=4, **extra):
 
 
 STATE = '{"interval_days": 4, "last_run": "2026-01-01"}'
+
+
+def test_overlapping_checks_can_both_publish_their_state(tmp_path):
+    # Finish the second invocation between the first one's write and rename.
+    overlap = """
+    script=$1
+    mv() {
+      ( unset -f mv; source "$script" ) || return 1
+      command mv "$@"
+    }
+    """
+    out = run_scheduler(tmp_path, STATE, before=overlap)
+    assert out.count("State saved:") == 2
+    assert json.loads((tmp_path / "state").read_text())["interval_days"] == 5
+    assert not list(tmp_path.glob("state.*"))
+    if os.name == "posix":
+        assert (tmp_path / "state").stat().st_mode & 0o777 == 0o644  # readable on the host
 
 
 @pytest.mark.parametrize("elapsed", [4, 7, 11])
