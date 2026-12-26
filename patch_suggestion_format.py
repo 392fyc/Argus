@@ -1352,7 +1352,12 @@ def _thread_tokens(thread):
     return header_tokens - _GENERIC_MATCH_WORDS
 
 
-def finding_matches_thread(issue, thread, min_overlap=3, min_ratio=0.4):
+def _han_pairs(text):
+    """Adjacent pairs of Han characters: Chinese has no spaces between its words."""
+    return set(re.findall(r"(?=([\u4e00-\u9fff]{2}))", str(text or "")))
+
+
+def finding_matches_thread(issue, thread, min_overlap=3, min_ratio=0.4, min_han_pairs=12):
     """True when a new finding is the same complaint as an existing Argus thread.
 
     Conservative on purpose: the finding must be on the thread's file AND share
@@ -1360,22 +1365,28 @@ def finding_matches_thread(issue, thread, min_overlap=3, min_ratio=0.4):
     ``min_ratio`` of the shorter text. Two different findings in one file differ
     in their words, so they do not match. Reuses the tokenizer and thread key
     extraction that the top-level-reply matching already relies on.
+
+    That tokenizer drops Chinese characters, so two Chinese texts are compared by
+    ``min_han_pairs`` shared pairs of characters instead (Argus #93).
     """
     path = _norm_path(issue.get("relevant_file"))
     if not path or path != _norm_path(thread.get("path")):
         return False
-    a = _finding_tokens(issue)
+    signal = (thread.get("first_bot_body") or "").partition("<details>")[0]
+    a, b = _han_pairs(issue.get("issue_content")), _han_pairs(signal)
+    if min(len(a), len(b)) >= min_han_pairs:
+        min_overlap = min_han_pairs
+        parts = [_han_pairs(part) for part in _OTHER_LINE_DESCRIPTION.split(signal)]
+    else:
+        a, b, parts = _finding_tokens(issue), _thread_tokens(thread), _thread_token_parts(thread)
 
     def close(b):
         overlap = len(a & b) if a and b else 0
         return overlap >= min_overlap and overlap / min(len(a), len(b)) >= min_ratio
 
-    if not close(_thread_tokens(thread)):
-        return False
     # An agreed dual-review thread holds two descriptions: one of them must match
     # on its own too. This only ever narrows the rule above, never widens it.
-    parts = _thread_token_parts(thread)
-    return len(parts) == 1 or any(close(b) for b in parts)
+    return close(b) and any(close(part) for part in parts)
 
 
 # Where an agreed dual-review finding appends the other line's description
